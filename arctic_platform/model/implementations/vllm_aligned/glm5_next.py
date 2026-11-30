@@ -1021,6 +1021,32 @@ def _gather_tokens(group: Any, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
     return torch.cat(parts, dim=dim).to(dtype)
 
 
+def rank_route_window(routes: torch.Tensor, local: int, world: int, rank: int) -> torch.Tensor:
+    """This rank's ``local`` rows of router-replay ``routes`` (``[rows, layers, top_k]``): its own window when DSS
+    handed it the whole call (``rows >= local * world``), else its leading rows; padded with zeros (no capture: the
+    position routes itself, :func:`replay_mask`) when short."""
+    start = rank * local if routes.shape[0] >= local * world else 0
+    mine = routes[start : start + local]
+    if mine.shape[0] < local:
+        mine = torch.cat([mine, mine.new_zeros((local - mine.shape[0], *mine.shape[1:]))])
+    return mine.to(torch.long)  # one dtype on every rank for the gather
+
+
+def _gather_rank_routes(group: Any, routes: torch.Tensor | None, local: int, device: torch.device) -> torch.Tensor | None:
+    """The sequence-parallel call's router-replay routes, gathered so that every rank of ``group`` runs the same
+    collectives whatever shape DSS handed it (its window, the whole call, a short or no capture). A shape test per
+    rank deciding whether to gather hung the SP 16 trainer on a small micro-batch (ranks disagreed, Nov 29)."""
+    world, rank = torch.distributed.get_world_size(group), torch.distributed.get_rank(group)
+    shape = torch.tensor([0 if routes is None else 1, *(routes.shape[1:] if routes is not None else (0, 0))],
+                         dtype=torch.long, device=device)  # fmt: skip
+    torch.distributed.all_reduce(shape, op=torch.distributed.ReduceOp.MAX, group=group)
+    if shape[0].item() == 0:
+        return None
+    if routes is None:  # another rank has captures: route this window itself (zeros), in the same gather
+        routes = torch.zeros((local, int(shape[1]), int(shape[2])), dtype=torch.long, device=device)
+    return _gather_tokens(group, rank_route_window(routes, local, world, rank))
+
+
 def _gather_rows(group: Any, x: torch.Tensor, chunk: int, total: int) -> torch.Tensor:
     """The ranks' rows of ``x`` (each at most ``chunk``, padded to it for the collective) concatenated in rank order,
     ``total`` rows. With gradients on (the per-op backward) the gather is autograd-aware: its backward sums the ranks'
@@ -2124,8 +2150,7 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
     group, local = getattr(model, "_vllm_aligned_sp_group", None), input_ids.numel()
     if group is not None:
         # Each rank holds a contiguous window of the packed call; concatenated in rank order they are the call.
-        if routes is not None and routes.shape[0] < local * torch.distributed.get_world_size(group):
-            routes = _gather_tokens(group, routes[:local])
+        routes = _gather_rank_routes(group, routes, local, input_ids.device)
         input_ids, position_ids, labels, trained = (_gather_tokens(group, t.reshape(1, -1), dim=1)
                                                     for t in (input_ids, position_ids, labels, trained))  # fmt: skip
         plan = None if plan is None else _gather_tokens(group, plan.reshape(1, -1, *plan.shape[-2:]), dim=1)

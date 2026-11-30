@@ -674,6 +674,20 @@ def test_replay_mask_takes_distinct_in_range_routes_only():
     assert replay_mask(routes, 16).tolist() == [True, False, False, False, False]
 
 
+def test_rank_route_window_takes_each_ranks_window_whatever_shape_dss_hands_it():
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import rank_route_window
+
+    world, local = 4, 3
+    call = torch.arange(world * local * 2).reshape(world * local, 1, 2)  # the whole packed call's routes
+    windows = [rank_route_window(call, local, world, r) for r in range(world)]
+    assert torch.equal(torch.cat(windows), call)  # ranks holding the whole call slice their own window
+    own = [rank_route_window(call[r * local : (r + 1) * local], local, world, r) for r in range(world)]
+    assert torch.equal(torch.cat(own), call)  # ranks holding only their window keep it
+    padded = rank_route_window(call[:2], local, world, 1)  # a short capture is padded with no-capture rows
+    assert padded.shape == (local, 1, 2) and torch.equal(padded[:2], call[:2]) and not padded[2].any()
+    assert all(w.dtype == torch.long for w in windows + own + [padded])
+
+
 def test_moe_replays_captured_experts_and_routes_the_rest(monkeypatch):
     import types
 
