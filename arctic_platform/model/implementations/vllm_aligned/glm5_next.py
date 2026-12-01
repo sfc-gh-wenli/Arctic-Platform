@@ -73,6 +73,9 @@ MOE_DISPATCH_ENV = "ARCTIC_VLLM_ALIGNED_MOE_DISPATCH"
 # Bytes of indexer scores and top-k keys one chunk of query rows may hold (default 4 GiB): a long call's rows are
 # scored and selected a chunk at a time. Each row's logits and top-k are its own, so the bits do not change.
 INDEXER_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_INDEXER_CHUNK_BYTES"
+# "1": each layer's input streams wait for the backward in pinned host memory instead of on the GPU (same values),
+# as the stock trainer's activation offload keeps its checkpoints: about 0.65 GB a layer at 13k tokens a rank.
+OFFLOAD_ENV = "ARCTIC_VLLM_ALIGNED_OFFLOAD"
 # Sampler switches of glm5_batch_invariance the trainer must share (the pre-norm GEMM's split count changes the bits;
 # the fused router and the top-k kernels give the same bits, and the trainer runs the same functions).
 SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
@@ -315,13 +318,25 @@ class _AlignedLayer(torch.autograd.Function):
     @staticmethod
     def forward(ctx, streams: torch.Tensor, run_aligned: Callable, run_stock: Callable) -> torch.Tensor:
         ctx.run_stock = run_stock
-        ctx.save_for_backward(streams)
+        ctx.offloaded = None
+        if os.environ.get(OFFLOAD_ENV) == "1" and streams.is_cuda:
+            # A copy on the current stream, so the caching allocator cannot hand out `streams`' memory before it ends.
+            host = torch.empty(streams.shape, dtype=streams.dtype, device="cpu", pin_memory=True)
+            host.copy_(streams, non_blocking=True)
+            ctx.offloaded = (host, streams.device, streams.requires_grad)
+        else:
+            ctx.save_for_backward(streams)
         with torch.no_grad():
             return run_aligned(streams)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        (streams,) = ctx.saved_tensors
+        if ctx.offloaded is not None:
+            host, device, requires_grad = ctx.offloaded
+            streams = host.to(device, non_blocking=True).requires_grad_(requires_grad)
+            ctx.offloaded = None
+        else:
+            (streams,) = ctx.saved_tensors
         # Index and scatter accumulations accumulate with atomics by default (0.2-0.8% run to run at a MoE layer);
         # torch's deterministic implementations make the layer's backward bitwise reproducible. Its fill of new
         # tensors stays off: DeepEP writes its receive buffers from its own stream, which the fill would race.
