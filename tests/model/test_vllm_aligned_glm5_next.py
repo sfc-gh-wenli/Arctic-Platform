@@ -674,6 +674,24 @@ def test_replay_mask_takes_distinct_in_range_routes_only():
     assert replay_mask(routes, 16).tolist() == [True, False, False, False, False]
 
 
+def test_indexer_row_chunk_bounds_scores_and_keys_per_chunk():
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import indexer_row_chunk
+
+    pools = 52_429  # a 209,715-token row's complete pools at index_kpool 4
+    rows = indexer_row_chunk(pools, 4 << 30)
+    assert rows * pools * 12 <= 4 << 30 < (rows + 1) * pools * 12  # fp32 scores + int64 keys fill the budget
+    assert indexer_row_chunk(10**9, 1) == 1  # always at least one row
+
+
+def test_moe_gathers_experts_by_default(monkeypatch):
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    monkeypatch.delenv(glm5_next.MOE_DISPATCH_ENV, raising=False)
+    assert glm5_next._moe_dispatch() is False
+    monkeypatch.setenv(glm5_next.MOE_DISPATCH_ENV, "1")
+    assert glm5_next._moe_dispatch() is True
+
+
 def test_rank_route_window_takes_each_ranks_window_whatever_shape_dss_hands_it():
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import rank_route_window
 

@@ -65,9 +65,14 @@ SP_QUERIES_ENV = "ARCTIC_VLLM_ALIGNED_SP_QUERIES"
 # "1"/"0": the backward ("vllm") takes the forward's mixer and MoE outputs instead of recomputing them (same values).
 # Default: with sequence parallelism, where a rank keeps only its shard's rows.
 KEEP_OUTPUTS_ENV = "ARCTIC_VLLM_ALIGNED_KEEP_OUTPUTS"
-# "0": the aligned MoE gathers every expert's weights onto every expert-parallel rank instead of sending each
-# (token, expert) pair to the expert's rank (same bits); "alternate": one call each way in turn (an A/B in one job).
+# "1": the aligned MoE sends each (token, expert) pair to the expert's rank instead of gathering every expert's weights
+# onto every expert-parallel rank (same bits); "alternate": one call each way in turn (an A/B in one job). The default
+# gathers: on the 8-layer SP 16 / EP 32 proxy the pair exchange was 1.5-3x slower from 16k to 64k tokens a call and
+# fell off a cliff past ~176k (210k: 36-46 s against 11-15 s gathered, Nov 30).
 MOE_DISPATCH_ENV = "ARCTIC_VLLM_ALIGNED_MOE_DISPATCH"
+# Bytes of indexer scores and top-k keys one chunk of query rows may hold (default 4 GiB): a long call's rows are
+# scored and selected a chunk at a time. Each row's logits and top-k are its own, so the bits do not change.
+INDEXER_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_INDEXER_CHUNK_BYTES"
 # Sampler switches of glm5_batch_invariance the trainer must share (the pre-norm GEMM's split count changes the bits;
 # the fused router and the top-k kernels give the same bits, and the trainer runs the same functions).
 SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
@@ -87,7 +92,7 @@ _CALL = {"index": -1, "tokens": 0, "start": 0.0}
 
 
 def _moe_dispatch() -> bool:
-    mode = os.environ.get(MOE_DISPATCH_ENV, "1")
+    mode = os.environ.get(MOE_DISPATCH_ENV, "0")
     return _CALL["index"] % 2 == 0 if mode == "alternate" else mode != "0"
 
 # Set while a layer's backward recomputes the aligned forward with every kernel call differentiable (``vllm_op``).
@@ -695,6 +700,12 @@ INDEXER_K_NORM_EPS = 1e-6
 INDEXER_PADDED_HEADS = 32
 
 
+def indexer_row_chunk(pools: int, budget_bytes: int) -> int:
+    """Query rows per indexer chunk: fp32 scores plus int64 top-k keys (12 bytes) per (row, pool) within
+    ``budget_bytes``, at least one row."""
+    return max(1, budget_bytes // max(1, 12 * pools))
+
+
 def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: torch.Tensor, cu_seqlens: torch.Tensor,
                  config: Any, width: int, keys: tuple[torch.Tensor, torch.Tensor] | None = None,
                  queries: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
@@ -768,10 +779,15 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
     seq_of_token = torch.repeat_interleave(torch.arange(lengths.numel(), device=x.device), lengths)[long_tokens]
     ks = pool_starts[seq_of_token].to(torch.int32)
     ke = ks + ((query_positions[long_rows] + 1) // kpool).to(torch.int32)
-    logits = fp8_fp4_mqa_logits((q_fp8[long_rows], None), (k_pool, k_scale), weights[long_rows], ks, ke,
-                                clean_logits=False)  # fmt: skip
     pool_topk = torch.empty((long_rows.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
-    deterministic_topk(logits, ks, ke, topk_tokens // kpool, pool_topk)
+    step = indexer_row_chunk(k_pool.shape[0], int(os.environ.get(INDEXER_CHUNK_ENV, 4 << 30)))
+    for first_row in range(0, long_rows.numel(), step):  # the [rows, pools] scores and keys, a chunk of rows at a time
+        part = slice(first_row, first_row + step)
+        rows_part = long_rows[part]
+        logits = fp8_fp4_mqa_logits((q_fp8[rows_part], None), (k_pool, k_scale), weights[rows_part], ks[part],
+                                    ke[part], clean_logits=False)  # fmt: skip
+        deterministic_topk(logits, ks[part], ke[part], topk_tokens // kpool, pool_topk[part])
+        del logits
     expanded = kpool_ops.expand_pools_and_append_tail(pool_topk.to(torch.int64),
                                                       (query_positions[long_rows] + 1).to(torch.int32), kpool)  # fmt: skip
     rows = torch.full((long_rows.numel(), width), -1, dtype=torch.int32, device=x.device)
