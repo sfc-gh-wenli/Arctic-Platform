@@ -76,6 +76,9 @@ INDEXER_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_INDEXER_CHUNK_BYTES"
 # "1": each layer's input streams wait for the backward in pinned host memory instead of on the GPU (same values),
 # as the stock trainer's activation offload keeps its checkpoints: about 0.65 GB a layer at 13k tokens a rank.
 OFFLOAD_ENV = "ARCTIC_VLLM_ALIGNED_OFFLOAD"
+# "1": where the SP ranks sharing a TP rank's KDA cannot split it by request (one long row), they split its heads
+# instead (same bits), rather than each computing all of them.
+KDA_HEAD_SPLIT_ENV = "ARCTIC_VLLM_ALIGNED_KDA_HEAD_SPLIT"
 # Sampler switches of glm5_batch_invariance the trainer must share (the pre-norm GEMM's split count changes the bits;
 # the fused router and the top-k kernels give the same bits, and the trainer runs the same functions).
 SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
@@ -666,6 +669,14 @@ def _single_turn_kda_layout(cu_seqlens: torch.Tensor, prompt_lens: torch.Tensor,
 
 def _kda_rank(w: Any, x: torch.Tensor, cu_seqlens: torch.Tensor, config: Any, prompt_lens: torch.Tensor | None,
               trace: dict | None, prefill_chunk: int = 0, layout: Any = None) -> torch.Tensor:  # fmt: skip
+    core = _kda_rank_core(w, x, cu_seqlens, config, prompt_lens, trace, prefill_chunk, layout)
+    return add_lora(_linear(core, w.o_weight), core, [w.o_lora], (w.o_weight.shape[0],))
+
+
+def _kda_rank_core(w: Any, x: torch.Tensor, cu_seqlens: torch.Tensor, config: Any, prompt_lens: torch.Tensor | None,
+                   trace: dict | None, prefill_chunk: int = 0, layout: Any = None) -> torch.Tensor:  # fmt: skip
+    """:func:`_kda_rank` before ``o_proj``: the gated-normed core output, ``[tokens, heads * head_dim]``. Every op is
+    column- or head-parallel, so ``w``'s heads give the bits they have inside a call over more heads."""
     heads, head_dim = w.heads, w.head_dim
     projection = heads * head_dim
     tokens = x.shape[0]
@@ -691,7 +702,7 @@ def _kda_rank(w: Any, x: torch.Tensor, cu_seqlens: torch.Tensor, config: Any, pr
     core = _op(_gated_norm_kernel, "ref_gated_rms_norm", core, g2, w.o_norm, eps=KDA_O_NORM_EPS).reshape(tokens, -1)
     if trace is not None:
         trace.update(normed=core)
-    return add_lora(_linear(core, w.o_weight), core, [w.o_lora], (w.o_weight.shape[0],))
+    return core
 
 
 SPARSE_TOPK_BLOCK = 128  # sparse MLA tiles the top-k index buffer in 128 columns
@@ -1211,6 +1222,7 @@ def _sp_spans(ctx: Any, size: int, kda: bool) -> tuple[Callable[[int], list[tupl
             cuts = [max(cuts[: i + 1]) for i in range(len(cuts))]
             if all(lo < hi for lo, hi in zip(cuts[:-1], cuts[1:])):
                 table = [[(cuts[s % copies], cuts[s % copies + 1])] for s in range(size)]
+        ctx.sp_cache[("kda_by_requests", kda)] = table is not None
         if table is None:
             table = []
             for s in range(size):
@@ -1245,13 +1257,20 @@ def _sequence_parallel_mixer(layer: Any, x: torch.Tensor, ctx: Any) -> torch.Ten
     mine = owned(me)
     if getattr(ctx, "sp_cache", None) is None:
         ctx.sp_cache = {}
-    spans_of, restrict = _sp_spans(ctx, size, layer.block_type == "linear_attention")
+    kda = layer.block_type == "linear_attention"
+    spans_of, restrict = _sp_spans(ctx, size, kda)
     record = _record(ctx, layer)
     whole = types.SimpleNamespace(**{**vars(ctx), "sp_group": None, "replay": None if record is None else {}})
     with _phase("sp.gather"):
         x = _gather_rows(group, x, ctx.sp_chunk, ctx.sp_tokens)
+    copies = size // tp if size > tp and size % tp == 0 else 1
+    head_split = (kda and copies > 1 and os.environ.get(KDA_HEAD_SPLIT_ENV) == "1"
+                  and not ctx.sp_cache[("kda_by_requests", True)] and layer.self_attn.num_heads % (tp * copies) == 0)  # fmt: skip
     with _phase(f"sp.partials.{layer.block_type}"):
-        partials = _mixer_partials(layer, x, whole, mine, spans_of(me), restrict)
+        if head_split:
+            partials = [_kda_head_split_partial(layer.self_attn, x, whole, group, me, copies, spans_of)]
+        else:
+            partials = _mixer_partials(layer, x, whole, mine, spans_of(me), restrict)
     if record is not None:
         rows = whole.replay.get(id(layer), {}).get("topk")
         if rows is not None:
@@ -1318,6 +1337,44 @@ def _kda_partials_between(attn: Any, x: torch.Tensor, ctx: Any, ranks, lo: int, 
     cu, layout, prompt_lens = ctx.sp_cache[key]
     return kda_partials(attn, x[lo:hi], cu, ctx.config, prompt_lens, None, tp, getattr(ctx, "prefill_chunk", 0),
                         layout, ranks)  # fmt: skip
+
+
+def _kda_head_split_partial(attn: Any, x: torch.Tensor, ctx: Any, group: Any, me: int, copies: int,
+                            spans_of: Callable[[int], list[tuple[int, int]]]) -> torch.Tensor:  # fmt: skip
+    """TP rank ``me // copies``'s KDA ``o_proj`` partial at the tokens SP rank ``me`` hands on (``spans_of(me)``),
+    for when the ``copies`` SP ranks sharing that TP rank cannot split its requests (one long request): each computes
+    the core of its own ``1 / copies`` of the rank's heads over the whole sequence (head-parallel: the bits those
+    heads have in the whole rank's call), the ranks exchange their heads' rows at each other's tokens, and each runs
+    the whole rank's ``o_proj`` on its own tokens."""
+    tp, turns = getattr(ctx, "tp", 1), getattr(ctx, "turns", None)
+    rank, part = me // copies, me % copies
+    peers = [rank * copies + p for p in range(copies)]
+    core = _kda_rank_core(_kda_weights(attn, tp * copies, rank * copies + part), x, ctx.cu_seqlens, ctx.config,
+                          getattr(ctx, "prompt_lens", None), None, getattr(ctx, "prefill_chunk", 0),
+                          turns and turns.kda)  # fmt: skip
+
+    def rows(spans: list[tuple[int, int]]) -> torch.Tensor:
+        return torch.cat([core[a:b] for a, b in spans]) if spans else core[:0]
+
+    size = torch.distributed.get_world_size(group)
+    mine = sum(b - a for a, b in spans_of(me))
+    send, send_rows, recv_rows = [], [0] * size, [0] * size
+    for peer in peers:  # all_to_all_single orders both sides by rank
+        if peer != me:
+            block = rows(spans_of(peer))
+            send.append(block)
+            send_rows[peer], recv_rows[peer] = block.shape[0], mine
+    received = _AllToAllRows.apply(group, torch.cat(send) if send else core[:0], send_rows, recv_rows)
+    parts, offset = [], 0
+    for peer in peers:
+        if peer == me:
+            parts.append(rows(spans_of(me)))
+        else:
+            parts.append(received[offset : offset + mine])
+            offset += mine
+    full = torch.cat(parts, dim=-1)  # part p holds the rank's heads [p * h / copies, (p + 1) * h / copies)
+    w = _kda_weights(attn, tp, rank)
+    return add_lora(_linear(full, w.o_weight), full, [w.o_lora], (w.o_weight.shape[0],))
 
 
 def _mixer(layer: Any, x: torch.Tensor, ctx: Any) -> torch.Tensor:

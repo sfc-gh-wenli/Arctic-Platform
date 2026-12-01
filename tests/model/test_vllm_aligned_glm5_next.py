@@ -489,6 +489,20 @@ def test_kda_rank_weights_are_vllm_tensor_parallel_shards():
     assert torch.equal(w.f_b, gate.f_b_proj.weight[half]) and torch.equal(w.g_b, attn.g_b_proj.weight[half])
     assert torch.equal(w.a_log, gate.A_log[2:]) and torch.equal(w.dt_bias, gate.dt_bias[half])
     assert torch.equal(w.o_weight, attn.o_proj.weight[:, half]) and w.o_lora is None
+    # The KDA head split: rank 1 of tp 2 is ranks 2 and 3 of tp 4, its heads in order.
+    parts = [glm5_next._kda_weights(attn, tp=4, rank=r) for r in (2, 3)]
+    split = lambda t, n: t.split(n)  # noqa: E731
+    p = projection // 4
+    for block in range(4):  # q, k, v, then b (one row a head)
+        n = p if block < 3 else heads // 4
+        coarse = w.merged[block * 2 * p : block * 2 * p + 2 * n] if block < 3 else w.merged[6 * p : 6 * p + 2 * n]
+        fine = torch.cat([q.merged[block * p : block * p + n] if block < 3 else q.merged[3 * p : 3 * p + n] for q in parts])
+        assert torch.equal(coarse, fine)
+    assert torch.equal(torch.cat([split(q.conv, p)[c] for c in range(3) for q in parts]).reshape(3, 2, p, -1)
+                       .flatten(1, 2).flatten(0, 1), w.conv)  # fmt: skip
+    for name in ("f_b", "g_b", "a_log", "dt_bias"):
+        assert torch.equal(torch.cat([getattr(q, name) for q in parts]), getattr(w, name))
+    assert torch.equal(torch.cat([q.o_weight for q in parts], dim=1), w.o_weight)
 
 
 def test_lm_head_logits_are_the_ranks_vocabulary_slices(monkeypatch):
