@@ -913,6 +913,8 @@ class InferenceWorker(StreamingWorkerMixin):
         # Chat parsers for this engine's model; None when chat is unsupported.
         self._chat_model: ChatModel | None = None
         self._router_replay_tx: Any = None
+        # Base-weight loads so far: the prefix-cache salt under ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS.
+        self._weight_loads = 0
         self._router_replay_tx_on_host = False
         self._router_replay_staging_bytes: int | None = None
         self._router_replay_group: Any = None
@@ -1517,6 +1519,12 @@ class InferenceWorker(StreamingWorkerMixin):
             prompt_input: Any = {"prompt_token_ids": effective_prompt}
         else:
             prompt_input = effective_prompt
+        from arctic_platform.inference import envs
+
+        if envs.ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS:
+            if isinstance(prompt_input, str):
+                prompt_input = {"prompt": prompt_input}
+            prompt_input = {**prompt_input, "cache_salt": f"weights-{self._weight_loads}"}
 
         final_output = await self._generate_once(
             prompt_input,
@@ -1865,6 +1873,7 @@ class InferenceWorker(StreamingWorkerMixin):
             args=(master_addr, master_port, rank_offset, world_size,
                   bucket_size, engine_only, direct_mode, reverse),
         )
+        self._weight_loads += 1
         return _with_rank_recv_l2_sq(results)
 
     @stream_lifecycle_change
@@ -1891,6 +1900,7 @@ class InferenceWorker(StreamingWorkerMixin):
                   bucket_size, engine_only, weight_format),
         )
         results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
+        self._weight_loads += 1
         if not results:
             return {}
         if not engine_only:
@@ -1978,6 +1988,7 @@ class InferenceWorker(StreamingWorkerMixin):
         results = await self.llm.collective_rpc(
             "load_weights_cuda_ipc", args=(ipc_payload,),
         )
+        self._weight_loads += 1
         return _with_rank_recv_l2_sq(results)
 
     async def load_weights_cuda_ipc_chunk(
@@ -1988,6 +1999,7 @@ class InferenceWorker(StreamingWorkerMixin):
             "load_weights_cuda_ipc_chunk",
             args=(ipc_payload, validate_names),
         )
+        self._weight_loads += 1
         return _with_rank_recv_l2_sq(results)
 
     async def load_weights_from_shm_path(self, path: str) -> dict[str, Any]:
@@ -1995,6 +2007,7 @@ class InferenceWorker(StreamingWorkerMixin):
         results = await self.llm.collective_rpc(
             "load_weights_from_shm_path", args=(path,),
         )
+        self._weight_loads += 1
         return _with_rank_recv_l2_sq(results)
 
     async def compute_weight_norm(self) -> dict[str, Any]:
