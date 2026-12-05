@@ -69,6 +69,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request ends they are cached again under the old weights' KV. "trajectory": also with the request's router-replay
     # sample id, so trajectories share no blocks either: under router replay a re-prefilled position takes its own
     # trajectory's captured routes, which differ between trajectories once they were captured at different weights.
+    # "trajectory_only": the sample id and an epoch that moves only when a prefix-cache reset fails (or the weights
+    # changed with no successful reset since): after a successful reset no old block is left, and a request preempted
+    # across the sync, recomputed at the new weights, serves the next turn instead of being prefilled again.
     # "0" or unset: off.
     "ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS":
     lambda: os.getenv("ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS", "0"),
