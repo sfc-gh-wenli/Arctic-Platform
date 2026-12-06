@@ -915,10 +915,10 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx: Any = None
         # Base-weight loads so far: the prefix-cache salt under ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS.
         self._weight_loads = 0
-        # ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS=trajectory_only: the salt epoch, and while generation is paused the
-        # weight loads at the pause's start and whether a prefix-cache reset succeeded since
+        # ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS=trajectory_only: failed prefix-cache resets, and the weight loads at
+        # the last successful one
         self._salt_epoch = 0
-        self._salt_pause: dict | None = None
+        self._reset_loads = 0
         self._router_replay_tx_on_host = False
         self._router_replay_staging_bytes: int | None = None
         self._router_replay_group: Any = None
@@ -1533,12 +1533,12 @@ class InferenceWorker(StreamingWorkerMixin):
             if salt_mode == "trajectory" and sample_id is not None:
                 salt = f"{salt}:{sample_id}"
             elif salt_mode == "trajectory_only":
-                # Nothing is computed while generation is paused, so a successful reset in the pause a sync loads
-                # its weights in leaves no block of the old weights, and the salt survives the sync: a request
-                # preempted across it (recomputed at the new weights under the salt it arrived with) serves the next
-                # turn. The epoch moves when a reset fails, when a pause loads weights with no successful reset, or
-                # when weights load outside a pause (_count_weight_load).
+                # A successful reset dropped every block of the old weights, so the salt survives the sync and a
+                # request preempted across it (recomputed at the new weights under the salt it arrived with) serves
+                # the next turn. Only a failed reset, which leaves held blocks to be cached again, moves the epoch.
                 salt = f"epoch-{self._salt_epoch}:{sample_id}"
+                if self._weight_loads != self._reset_loads:  # weights changed with no successful reset since
+                    salt = f"{salt}:weights-{self._weight_loads}"
             prompt_input = {**prompt_input, "cache_salt": salt}
 
         final_output = await self._generate_once(
@@ -1812,7 +1812,6 @@ class InferenceWorker(StreamingWorkerMixin):
             return {"status": "skipped", "reason": f"state={self.state.value}"}
         await self.llm.pause_generation(mode=mode, clear_cache=clear_cache)
         self._stream_engine_paused = True
-        self._salt_pause = {"loads": self._weight_loads, "reset": False}
         logger.info(
             "Worker %d pause_generation(mode=%s, clear_cache=%s)",
             os.getpid(),
@@ -1829,7 +1828,6 @@ class InferenceWorker(StreamingWorkerMixin):
         if await self.llm.is_paused():
             return {"status": "skipped", "reason": "already paused"}
         await self.llm.pause_generation(mode="keep", clear_cache=False)
-        self._salt_pause = {"loads": self._weight_loads, "reset": False}
         return {"status": "frozen"}
 
     async def resume_generation(self) -> dict[str, Any]:
@@ -1838,16 +1836,8 @@ class InferenceWorker(StreamingWorkerMixin):
         await self.llm.collective_rpc("_arl_cuda_sync")
         await self.llm.resume_generation()
         self._stream_engine_paused = False
-        pause, self._salt_pause = self._salt_pause, None
-        if pause is not None and self._weight_loads != pause["loads"] and not pause["reset"]:
-            self._salt_epoch += 1
         logger.info("Worker %d cuda barrier + resume_generation", os.getpid())
         return {"status": "resumed"}
-
-    def _count_weight_load(self) -> None:
-        self._weight_loads += 1
-        if self._salt_pause is None:  # loaded while generating: blocks of the old weights may be cached again
-            self._salt_epoch += 1
 
     async def reset_prefix_cache(
         self,
@@ -1873,10 +1863,10 @@ class InferenceWorker(StreamingWorkerMixin):
                 attempts,
             )
             if reset_ok or time.monotonic() >= deadline:
-                if not reset_ok:
+                if reset_ok:
+                    self._reset_loads = self._weight_loads
+                else:
                     self._salt_epoch += 1
-                elif self._salt_pause is not None:
-                    self._salt_pause["reset"] = True
                 return {
                     "status": "ok" if reset_ok else "failed",
                     "reset_ok": reset_ok,
@@ -1902,7 +1892,7 @@ class InferenceWorker(StreamingWorkerMixin):
             args=(master_addr, master_port, rank_offset, world_size,
                   bucket_size, engine_only, direct_mode, reverse),
         )
-        self._count_weight_load()
+        self._weight_loads += 1
         return _with_rank_recv_l2_sq(results)
 
     @stream_lifecycle_change
@@ -1929,7 +1919,7 @@ class InferenceWorker(StreamingWorkerMixin):
                   bucket_size, engine_only, weight_format),
         )
         results = maybe_collect_broadcast_verification(results, engine_only=engine_only, llm=self.llm, rank_offset=rank_offset)
-        self._count_weight_load()
+        self._weight_loads += 1
         if not results:
             return {}
         if not engine_only:
@@ -2017,7 +2007,7 @@ class InferenceWorker(StreamingWorkerMixin):
         results = await self.llm.collective_rpc(
             "load_weights_cuda_ipc", args=(ipc_payload,),
         )
-        self._count_weight_load()
+        self._weight_loads += 1
         return _with_rank_recv_l2_sq(results)
 
     async def load_weights_cuda_ipc_chunk(
@@ -2028,7 +2018,7 @@ class InferenceWorker(StreamingWorkerMixin):
             "load_weights_cuda_ipc_chunk",
             args=(ipc_payload, validate_names),
         )
-        self._count_weight_load()
+        self._weight_loads += 1
         return _with_rank_recv_l2_sq(results)
 
     async def load_weights_from_shm_path(self, path: str) -> dict[str, Any]:
@@ -2036,7 +2026,7 @@ class InferenceWorker(StreamingWorkerMixin):
         results = await self.llm.collective_rpc(
             "load_weights_from_shm_path", args=(path,),
         )
-        self._count_weight_load()
+        self._weight_loads += 1
         return _with_rank_recv_l2_sq(results)
 
     async def compute_weight_norm(self) -> dict[str, Any]:
