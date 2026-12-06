@@ -915,10 +915,6 @@ class InferenceWorker(StreamingWorkerMixin):
         self._router_replay_tx: Any = None
         # Base-weight loads so far: the prefix-cache salt under ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS.
         self._weight_loads = 0
-        # ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS=trajectory_only: failed prefix-cache resets, and the weight loads at
-        # the last successful one
-        self._salt_epoch = 0
-        self._reset_loads = 0
         self._router_replay_tx_on_host = False
         self._router_replay_staging_bytes: int | None = None
         self._router_replay_group: Any = None
@@ -1526,19 +1522,12 @@ class InferenceWorker(StreamingWorkerMixin):
         from arctic_platform.inference import envs
 
         salt_mode = envs.ARCTIC_INFERENCE_SALT_PREFIX_BY_WEIGHTS
-        if salt_mode not in ("", "0") and not (salt_mode == "trajectory_only" and sample_id is None):
+        if salt_mode not in ("", "0"):
             if isinstance(prompt_input, str):
                 prompt_input = {"prompt": prompt_input}
             salt = f"weights-{self._weight_loads}"
             if salt_mode == "trajectory" and sample_id is not None:
                 salt = f"{salt}:{sample_id}"
-            elif salt_mode == "trajectory_only":
-                # A successful reset dropped every block of the old weights, so the salt survives the sync and a
-                # request preempted across it (recomputed at the new weights under the salt it arrived with) serves
-                # the next turn. Only a failed reset, which leaves held blocks to be cached again, moves the epoch.
-                salt = f"epoch-{self._salt_epoch}:{sample_id}"
-                if self._weight_loads != self._reset_loads:  # weights changed with no successful reset since
-                    salt = f"{salt}:weights-{self._weight_loads}"
             prompt_input = {**prompt_input, "cache_salt": salt}
 
         final_output = await self._generate_once(
@@ -1863,10 +1852,6 @@ class InferenceWorker(StreamingWorkerMixin):
                 attempts,
             )
             if reset_ok or time.monotonic() >= deadline:
-                if reset_ok:
-                    self._reset_loads = self._weight_loads
-                else:
-                    self._salt_epoch += 1
                 return {
                     "status": "ok" if reset_ok else "failed",
                     "reset_ok": reset_ok,
