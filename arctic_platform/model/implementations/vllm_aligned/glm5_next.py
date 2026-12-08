@@ -151,6 +151,9 @@ EXPERT_ROWS_MULTIPLE = 16
 _PHASE_PREFIX = contextvars.ContextVar("vllm_aligned_phase", default="fwd")
 _PHASE_NAMES: list[str] = []  # the open _phase blocks, innermost last
 _PHASES: list = []
+# Host (Python) seconds per phase since the last call: a rank whose host time far exceeds its GPU time in a phase is
+# holding its peers' collectives up from the CPU side.
+_HOST_PHASES: dict = {}
 _MARKS: list = []
 # Peak allocated bytes: per phase (the max over its runs) and per call. Each open phase holds the peak seen before its
 # latest child reset the device counter; the call's level holds the same for top-level phases.
@@ -200,6 +203,7 @@ def _timed_phase(name: str):
         torch.cuda.synchronize()
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     start.record()
+    host_start = time.perf_counter()
     outer = _MEM_STACK[-1] if _MEM_STACK else _MEM_CALL
     outer[0] = max(outer[0], torch.cuda.max_memory_allocated())
     torch.cuda.reset_peak_memory_stats()
@@ -212,6 +216,7 @@ def _timed_phase(name: str):
         end.record()
         key = f"{_PHASE_PREFIX.get()}.{name}"
         _PHASES.append((key, start, end))
+        _HOST_PHASES[key] = _HOST_PHASES.get(key, 0.0) + time.perf_counter() - host_start
         # the device counter keeps this phase's peak for its parent's later reads
         peak = max(_MEM_STACK.pop()[0], torch.cuda.max_memory_allocated())
         _MEM_PEAKS[key] = max(_MEM_PEAKS.get(key, 0), peak)
@@ -257,6 +262,9 @@ def _log_phases(tokens: int) -> None:
                 totals[f"bwd.grad.{base}"] += outs.pop(base).elapsed_time(event) / 1000
         _PHASES.clear()
         _MARKS.clear()
+        for key, seconds in _HOST_PHASES.items():
+            totals[f"host.{key}"] = seconds
+        _HOST_PHASES.clear()
         gib = float(1 << 30)
         for key, peak in _MEM_PEAKS.items():
             totals[f"mem.{key}"] = peak / gib
