@@ -252,6 +252,11 @@ def _log_phases(tokens: int) -> None:
         # the trainer resets the device's peak counter around its steps too: take the phases' peaks as well
         totals["mem.call_peak"] = max(_MEM_CALL[0], torch.cuda.max_memory_allocated(), *_MEM_PEAKS.values()) / gib
         totals["mem.reserved_now"] = torch.cuda.memory_reserved() / gib
+        # Allocations that failed, freed the cache and were retried (each a release and re-map of device memory).
+        stats = torch.cuda.memory_stats()
+        retries = stats.get("num_alloc_retries", 0)
+        totals["alloc_retries"] = retries - _CALL.get("alloc_retries", 0)
+        _CALL["alloc_retries"] = retries
         host = _host_memory()
         alloc_s = host.pop("alloc_s", 0.0)
         totals.update({f"mem.{k}": v / gib for k, v in host.items()})
