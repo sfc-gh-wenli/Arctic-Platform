@@ -131,6 +131,9 @@ DCP_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_DCP_CHUNK"
 # "1": time the forward's and backward's phases with CUDA events; rank 0 logs the totals at the next call ("all":
 # every rank also logs its own, to find the slowest data-parallel rank).
 PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE"
+# "1" (debug, with PROFILE_ENV): synchronize the device around every timed phase, so each phase owns its collectives'
+# waits; slows the call.
+PROFILE_SYNC_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE_SYNC"
 # "1": pin every FLA Triton autotuner to its first config. The backward's KDA references run FLA's chunk_kda, whose
 # autotuners benchmark each new shape on first contact (varlen turn-plan rows keep bringing new ones).
 PIN_FLA_ENV = "ARCTIC_VLLM_ALIGNED_PIN_FLA"
@@ -189,6 +192,10 @@ def _timed_phase(name: str):
     if os.environ.get(PROFILE_ENV) not in ("1", "all"):
         yield
         return
+    # NCCL runs on its own stream: without a device sync a collective's wait shows in the next kernel reading it.
+    sync = os.environ.get(PROFILE_SYNC_ENV) == "1"
+    if sync:
+        torch.cuda.synchronize()
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     start.record()
     outer = _MEM_STACK[-1] if _MEM_STACK else _MEM_CALL
@@ -198,6 +205,8 @@ def _timed_phase(name: str):
     try:
         yield
     finally:
+        if sync:
+            torch.cuda.synchronize()
         end.record()
         key = f"{_PHASE_PREFIX.get()}.{name}"
         _PHASES.append((key, start, end))
@@ -1955,7 +1964,7 @@ def moe(mlp: Any, x: torch.Tensor, config: Any, ep_group: Any = None, record: di
                             scoring_func=config.scoring_func, routed_scaling_factor=config.routed_scaling_factor,
                             e_score_correction_bias=mlp.expert_bias)  # fmt: skip
 
-    with torch.no_grad():
+    with torch.no_grad(), _phase("moe.router"):
         weights, ids = route(logits)
         if routes is not None:
             captured = replay_mask(routes, config.n_routed_experts)
@@ -2069,9 +2078,10 @@ def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group
         w13 = torch.cat([w1_r, w3_r], dim=1)
         w13_scale = None if s1_r is None else torch.cat([s1_r, s3_r], dim=1)
         step = rows if 0 < rows < x.shape[0] else max(x.shape[0], 1)
-        out.append(torch.cat([_routed_experts_kernel(x[a : a + step], weights[a : a + step], ids[a : a + step], w13,
-                                                     w13_scale, w2_r, s2_r, top_k=top_k, limit=limit)
-                              for a in range(0, max(x.shape[0], 1), step)]))  # fmt: skip
+        with _phase("moe.experts"):
+            out.append(torch.cat([_routed_experts_kernel(x[a : a + step], weights[a : a + step], ids[a : a + step],
+                                                         w13, w13_scale, w2_r, s2_r, top_k=top_k, limit=limit)
+                                  for a in range(0, max(x.shape[0], 1), step)]))  # fmt: skip
     return tuple(out)
 
 
@@ -2098,7 +2108,8 @@ def _sequence_parallel_moe(mlp: Any, x: torch.Tensor, weights: torch.Tensor, ids
     routed = _routed_experts_ranks(xs, ws, idss, experts=mlp.experts, total=config.n_routed_experts,
                                    ep_group=ep_group, tp=tp, top_k=config.num_experts_per_tok,
                                    limit=config.swiglu_limit, ranks=mine, rows=ctx.sp_chunk)  # fmt: skip
-    shared = shared_expert_partials(mlp.shared_expert, xs, config.swiglu_limit, tp, ranks=mine)
+    with _phase("moe.shared"):
+        shared = shared_expert_partials(mlp.shared_expert, xs, config.swiglu_limit, tp, ranks=mine)
     with _phase("moe.sp_route"):
         return _route_partials(group, {r: s + p for r, s, p in zip(mine, shared, routed)}, owned, spans_of, tp,
                                ctx.sp_chunk, ctx.shard)  # fmt: skip
