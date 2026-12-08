@@ -134,6 +134,8 @@ PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE"
 # "1" (debug, with PROFILE_ENV): synchronize the device around every timed phase, so each phase owns its collectives'
 # waits; slows the call.
 PROFILE_SYNC_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE_SYNC"
+# "1" (debug): log each call's first routed-expert inputs per rank: tokens, expert-id spread, the weights' layout.
+EXPERT_STATS_ENV = "ARCTIC_VLLM_ALIGNED_EXPERT_STATS"
 # "1": pin every FLA Triton autotuner to its first config. The backward's KDA references run FLA's chunk_kda, whose
 # autotuners benchmark each new shape on first contact (varlen turn-plan rows keep bringing new ones).
 PIN_FLA_ENV = "ARCTIC_VLLM_ALIGNED_PIN_FLA"
@@ -2054,6 +2056,23 @@ def _peer_ranks(ranks: list[int], experts: Any, total: int, ep_group: Any) -> li
     return None if all(row == list(ranks) for row in table) else table
 
 
+_EXPERT_STATS_LOGGED = [-1]
+
+
+def _log_expert_stats(x: torch.Tensor, ids: torch.Tensor, rank: int, w13: torch.Tensor, w2: torch.Tensor) -> None:
+    """Debug (:data:`EXPERT_STATS_ENV`): the first MoE layer's routed-expert inputs of the call on this rank."""
+    import logging
+
+    counts = torch.bincount(ids.reshape(-1).long(), minlength=1)
+    top = torch.topk(counts, min(5, counts.numel()))
+    logging.getLogger(__name__).warning(
+        "vllm_aligned expert stats: rank=%d call=%d tp_rank=%d tokens=%d pairs=%d experts_used=%d top=%s "
+        "w13=%s/%s/%s w2=%s/%s/%s", torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+        _CALL["index"], rank, x.shape[0], ids.numel(), int((counts > 0).sum()),
+        list(zip(top.indices.tolist(), top.values.tolist())), tuple(w13.shape), w13.stride(), w13.is_contiguous(),
+        tuple(w2.shape), w2.stride(), w2.is_contiguous())  # fmt: skip
+
+
 def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group: Any, tp: int, top_k: int,
                           limit: float, ranks=None, rows: int = 0) -> tuple[torch.Tensor, ...]:  # fmt: skip
     """Each tensor-parallel rank's routed-expert output: vLLM's Triton experts on that rank's shard of every expert's
@@ -2077,6 +2096,9 @@ def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group
                 w2_r, s2_r = _gathered_shard(experts.w2, scales[1], tp, rank, 2, total, ep_group)
         w13 = torch.cat([w1_r, w3_r], dim=1)
         w13_scale = None if s1_r is None else torch.cat([s1_r, s3_r], dim=1)
+        if os.environ.get(EXPERT_STATS_ENV) == "1" and _EXPERT_STATS_LOGGED[0] != _CALL["index"]:
+            _EXPERT_STATS_LOGGED[0] = _CALL["index"]
+            _log_expert_stats(x, ids, rank, w13, w2_r)
         step = rows if 0 < rows < x.shape[0] else max(x.shape[0], 1)
         with _phase("moe.experts"):
             out.append(torch.cat([_routed_experts_kernel(x[a : a + step], weights[a : a + step], ids[a : a + step],
