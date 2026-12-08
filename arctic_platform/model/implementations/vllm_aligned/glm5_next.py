@@ -51,6 +51,7 @@ import contextvars
 import functools
 import math
 import os
+import time
 from typing import Any
 from typing import Callable
 
@@ -406,23 +407,30 @@ def _torch_profile_step(index: int) -> None:
         import json
         import logging
 
-        prof, started = _TORCH_PROFILER.pop()
+        prof, started, began = _TORCH_PROFILER.pop()
         torch.cuda.synchronize()
+        wall = time.monotonic() - began
         prof.__exit__(None, None, None)
-        rows = []
+        rows, cpu_rows = [], []
         for e in prof.key_averages():
             device = getattr(e, "device_time_total", None)
             device = getattr(e, "cuda_time_total", 0) if device is None else device
             rows.append({"name": e.key[:90], "device_ms": round(device / 1000, 2), "calls": e.count})
+            cpu_rows.append({"name": e.key[:90], "self_cpu_ms": round(e.self_cpu_time_total / 1000, 2), "calls": e.count})
         rows.sort(key=lambda r: -r["device_ms"])
+        cpu_rows.sort(key=lambda r: -r["self_cpu_ms"])
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        logging.getLogger(__name__).warning("vllm_aligned kernels: rank=%d call=%d tokens=%d %s", rank, started,
-                                            _CALL["tokens"], json.dumps(rows[:60]))  # fmt: skip
+        log = logging.getLogger(__name__)
+        log.warning("vllm_aligned kernels: rank=%d call=%d tokens=%d %s", rank, started, _CALL["tokens"],
+                    json.dumps(rows[:60]))  # fmt: skip
+        # Self CPU time: a rank whose host is busy (Python loops, launches, syncs) leaves its peers' collectives waiting.
+        log.warning("vllm_aligned cpu ops: rank=%d call=%d wall_s=%.1f self_cpu_s=%.1f %s", rank, started, wall,
+                    sum(r["self_cpu_ms"] for r in cpu_rows) / 1000, json.dumps(cpu_rows[:40]))  # fmt: skip
     if index in wanted:
         prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                                   torch.profiler.ProfilerActivity.CUDA])  # fmt: skip
         prof.__enter__()
-        _TORCH_PROFILER.append((prof, index))
+        _TORCH_PROFILER.append((prof, index, time.monotonic()))
 
 
 def _bind(fn: Callable, static: dict) -> Callable:
