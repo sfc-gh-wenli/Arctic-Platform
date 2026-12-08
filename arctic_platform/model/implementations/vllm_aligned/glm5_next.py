@@ -2051,17 +2051,25 @@ def _exchanged_shards(weights: list[tuple[torch.Tensor, torch.Tensor | None, int
     return result
 
 
+_PEER_RANKS: dict = {}
+
+
 def _peer_ranks(ranks: list[int], experts: Any, total: int, ep_group: Any) -> list[list[int]] | None:
     """The tensor-parallel ranks every expert-parallel rank computes (``ranks`` here), when they differ and the experts
     are expert-parallel slices: the all-gather of :func:`_gathered_shard` would then pair different shards."""
     w1 = experts.w1
     if ep_group is None or callable(getattr(w1, "full_tensor", None)) or w1.shape[0] == total:
         return None
-    mine = torch.tensor(ranks, dtype=torch.int64, device=w1.device)
-    table = mine.new_empty(torch.distributed.get_world_size(ep_group) * len(ranks))
-    torch.distributed.all_gather_into_tensor(table, mine, group=ep_group)
-    table = table.view(-1, len(ranks)).tolist()
-    return None if all(row == list(ranks) for row in table) else table
+    # Every rank's TP ranks are fixed for the run: gathered once, not at every MoE layer (an all-gather over the whole
+    # expert-parallel group and a host sync, which tied every rank of both data-parallel groups together per layer).
+    key = (id(ep_group), tuple(ranks))
+    if key not in _PEER_RANKS:
+        mine = torch.tensor(ranks, dtype=torch.int64, device=w1.device)
+        table = mine.new_empty(torch.distributed.get_world_size(ep_group) * len(ranks))
+        torch.distributed.all_gather_into_tensor(table, mine, group=ep_group)
+        table = table.view(-1, len(ranks)).tolist()
+        _PEER_RANKS[key] = None if all(row == list(ranks) for row in table) else table
+    return _PEER_RANKS[key]
 
 
 _EXPERT_STATS_LOGGED = [-1]
