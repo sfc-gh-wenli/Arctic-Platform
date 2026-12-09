@@ -51,6 +51,7 @@ import contextvars
 import functools
 import math
 import os
+import time
 from typing import Any
 from typing import Callable
 
@@ -101,6 +102,10 @@ KDA_MIN_SHARE = 0.5
 # "1": each sequence-parallel rank runs the MoE's TP ranks it owns for its share of the group's tokens, as the
 # mixers do, gathering an eighth of the experts (_sequence_parallel_moe); same bits.
 SP_MOE_ENV = "ARCTIC_VLLM_ALIGNED_SP_MOE"
+# "1" (with SP_MOE_ENV): each MoE layer starts the next MoE layer's expert-shard exchange once it has its own shards,
+# so the all-to-all over the expert-parallel group overlaps this layer's experts and the next layer's mixer. Same
+# bytes; one more layer's shards held at a time.
+EXPERT_PREFETCH_ENV = "ARCTIC_VLLM_ALIGNED_EXPERT_PREFETCH"
 # "1" (default): the sampler forced a continuation's re-prefilled positions to its parent's captured routes.
 FORCED_ROUTES_ENV = "ARCTIC_VLLM_ALIGNED_FORCED_ROUTES"
 # Sampler switches of glm5_batch_invariance the trainer must share (the pre-norm GEMM's split count changes the bits;
@@ -130,6 +135,11 @@ DCP_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_DCP_CHUNK"
 # "1": time the forward's and backward's phases with CUDA events; rank 0 logs the totals at the next call ("all":
 # every rank also logs its own, to find the slowest data-parallel rank).
 PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE"
+# "1" (debug, with PROFILE_ENV): synchronize the device around every timed phase, so each phase owns its collectives'
+# waits; slows the call.
+PROFILE_SYNC_ENV = "ARCTIC_VLLM_ALIGNED_PROFILE_SYNC"
+# "1" (debug): log each call's first routed-expert inputs per rank: tokens, expert-id spread, the weights' layout.
+EXPERT_STATS_ENV = "ARCTIC_VLLM_ALIGNED_EXPERT_STATS"
 # "1": pin every FLA Triton autotuner to its first config. The backward's KDA references run FLA's chunk_kda, whose
 # autotuners benchmark each new shape on first contact (varlen turn-plan rows keep bringing new ones).
 PIN_FLA_ENV = "ARCTIC_VLLM_ALIGNED_PIN_FLA"
@@ -145,6 +155,9 @@ EXPERT_ROWS_MULTIPLE = 16
 _PHASE_PREFIX = contextvars.ContextVar("vllm_aligned_phase", default="fwd")
 _PHASE_NAMES: list[str] = []  # the open _phase blocks, innermost last
 _PHASES: list = []
+# Host (Python) seconds per phase since the last call: a rank whose host time far exceeds its GPU time in a phase is
+# holding its peers' collectives up from the CPU side.
+_HOST_PHASES: dict = {}
 _MARKS: list = []
 # Peak allocated bytes: per phase (the max over its runs) and per call. Each open phase holds the peak seen before its
 # latest child reset the device counter; the call's level holds the same for top-level phases.
@@ -188,8 +201,13 @@ def _timed_phase(name: str):
     if os.environ.get(PROFILE_ENV) not in ("1", "all"):
         yield
         return
+    # NCCL runs on its own stream: without a device sync a collective's wait shows in the next kernel reading it.
+    sync = os.environ.get(PROFILE_SYNC_ENV) == "1"
+    if sync:
+        torch.cuda.synchronize()
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     start.record()
+    host_start = time.perf_counter()
     outer = _MEM_STACK[-1] if _MEM_STACK else _MEM_CALL
     outer[0] = max(outer[0], torch.cuda.max_memory_allocated())
     torch.cuda.reset_peak_memory_stats()
@@ -197,9 +215,12 @@ def _timed_phase(name: str):
     try:
         yield
     finally:
+        if sync:
+            torch.cuda.synchronize()
         end.record()
         key = f"{_PHASE_PREFIX.get()}.{name}"
         _PHASES.append((key, start, end))
+        _HOST_PHASES[key] = _HOST_PHASES.get(key, 0.0) + time.perf_counter() - host_start
         # the device counter keeps this phase's peak for its parent's later reads
         peak = max(_MEM_STACK.pop()[0], torch.cuda.max_memory_allocated())
         _MEM_PEAKS[key] = max(_MEM_PEAKS.get(key, 0), peak)
@@ -245,12 +266,20 @@ def _log_phases(tokens: int) -> None:
                 totals[f"bwd.grad.{base}"] += outs.pop(base).elapsed_time(event) / 1000
         _PHASES.clear()
         _MARKS.clear()
+        for key, seconds in _HOST_PHASES.items():
+            totals[f"host.{key}"] = seconds
+        _HOST_PHASES.clear()
         gib = float(1 << 30)
         for key, peak in _MEM_PEAKS.items():
             totals[f"mem.{key}"] = peak / gib
         # the trainer resets the device's peak counter around its steps too: take the phases' peaks as well
         totals["mem.call_peak"] = max(_MEM_CALL[0], torch.cuda.max_memory_allocated(), *_MEM_PEAKS.values()) / gib
         totals["mem.reserved_now"] = torch.cuda.memory_reserved() / gib
+        # Allocations that failed, freed the cache and were retried (each a release and re-map of device memory).
+        stats = torch.cuda.memory_stats()
+        retries = stats.get("num_alloc_retries", 0)
+        totals["alloc_retries"] = retries - _CALL.get("alloc_retries", 0)
+        _CALL["alloc_retries"] = retries
         host = _host_memory()
         alloc_s = host.pop("alloc_s", 0.0)
         totals.update({f"mem.{k}": v / gib for k, v in host.items()})
@@ -406,23 +435,30 @@ def _torch_profile_step(index: int) -> None:
         import json
         import logging
 
-        prof, started = _TORCH_PROFILER.pop()
+        prof, started, began = _TORCH_PROFILER.pop()
         torch.cuda.synchronize()
+        wall = time.monotonic() - began
         prof.__exit__(None, None, None)
-        rows = []
+        rows, cpu_rows = [], []
         for e in prof.key_averages():
             device = getattr(e, "device_time_total", None)
             device = getattr(e, "cuda_time_total", 0) if device is None else device
             rows.append({"name": e.key[:90], "device_ms": round(device / 1000, 2), "calls": e.count})
+            cpu_rows.append({"name": e.key[:90], "self_cpu_ms": round(e.self_cpu_time_total / 1000, 2), "calls": e.count})
         rows.sort(key=lambda r: -r["device_ms"])
+        cpu_rows.sort(key=lambda r: -r["self_cpu_ms"])
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        logging.getLogger(__name__).warning("vllm_aligned kernels: rank=%d call=%d tokens=%d %s", rank, started,
-                                            _CALL["tokens"], json.dumps(rows[:60]))  # fmt: skip
+        log = logging.getLogger(__name__)
+        log.warning("vllm_aligned kernels: rank=%d call=%d tokens=%d %s", rank, started, _CALL["tokens"],
+                    json.dumps(rows[:60]))  # fmt: skip
+        # Self CPU time: a rank whose host is busy (Python loops, launches, syncs) leaves its peers' collectives waiting.
+        log.warning("vllm_aligned cpu ops: rank=%d call=%d wall_s=%.1f self_cpu_s=%.1f %s", rank, started, wall,
+                    sum(r["self_cpu_ms"] for r in cpu_rows) / 1000, json.dumps(cpu_rows[:40]))  # fmt: skip
     if index in wanted:
         prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                                   torch.profiler.ProfilerActivity.CUDA])  # fmt: skip
         prof.__enter__()
-        _TORCH_PROFILER.append((prof, index))
+        _TORCH_PROFILER.append((prof, index, time.monotonic()))
 
 
 def _bind(fn: Callable, static: dict) -> Callable:
@@ -1942,7 +1978,7 @@ def moe(mlp: Any, x: torch.Tensor, config: Any, ep_group: Any = None, record: di
                             scoring_func=config.scoring_func, routed_scaling_factor=config.routed_scaling_factor,
                             e_score_correction_bias=mlp.expert_bias)  # fmt: skip
 
-    with torch.no_grad():
+    with torch.no_grad(), _phase("moe.router"):
         weights, ids = route(logits)
         if routes is not None:
             captured = replay_mask(routes, config.n_routed_experts)
@@ -1996,27 +2032,46 @@ def _gathered_shard(weight: torch.Tensor, scale: torch.Tensor | None, tp: int, r
     return _full(w, total, ep_group), None if s is None else _full(s, total, ep_group)
 
 
+def _start_exchange(weights: list[tuple[torch.Tensor, torch.Tensor | None, int]], tp: int, wanted: list[int],
+                    ep_group: Any) -> Callable[[], list[tuple[torch.Tensor, torch.Tensor | None]]]:  # fmt: skip
+    """:func:`_exchanged_shards` launched asynchronously: returns the call that waits for it and unpacks the shards."""
+    sent = [[t for w, s, d in weights for t in _shard(w, s, tp, rank, d) if t is not None] for rank in wanted]
+    layout = sent[0]
+    send = torch.cat([t.contiguous().view(-1).view(torch.uint8) for parts in sent for t in parts])
+    out = torch.empty_like(send)
+    work = torch.distributed.all_to_all_single(out, send, group=ep_group, async_op=True)
+
+    def finish(send=send) -> list[tuple[torch.Tensor, torch.Tensor | None]]:  # `send` lives until the exchange ends
+        work.wait()
+        rows_by_rank = out.view(len(wanted), -1)
+        tensors, offset = [], 0
+        for t in layout:
+            n = t.numel() * t.element_size()
+            rows = rows_by_rank[:, offset : offset + n].contiguous().view(t.dtype)
+            tensors.append(rows.view(len(wanted) * t.shape[0], *t.shape[1:]))
+            offset += n
+        result, it = [], iter(tensors)
+        for _, s, _ in weights:
+            result.append((next(it), None if s is None else next(it)))
+        return result
+
+    return finish
+
+
 def _exchanged_shards(weights: list[tuple[torch.Tensor, torch.Tensor | None, int]], tp: int, wanted: list[int],
                       ep_group: Any) -> list[tuple[torch.Tensor, torch.Tensor | None]]:  # fmt: skip
     """:func:`_gathered_shard` of each ``(weight, scale, dim)`` where the expert-parallel ranks want different shards:
     each rank sends rank ``p`` its local experts' shard ``wanted[p]`` and receives every rank's local experts' shard of
     its own, all the weights and scales in one all-to-all of their bytes."""
-    sent = [[t for w, s, d in weights for t in _shard(w, s, tp, rank, d) if t is not None] for rank in wanted]
-    layout = sent[0]
-    send = torch.cat([t.contiguous().view(-1).view(torch.uint8) for parts in sent for t in parts])
-    out = torch.empty_like(send)
-    torch.distributed.all_to_all_single(out, send, group=ep_group)
-    out = out.view(len(wanted), -1)
-    tensors, offset = [], 0
-    for t in layout:
-        n = t.numel() * t.element_size()
-        rows = out[:, offset : offset + n].contiguous().view(t.dtype)
-        tensors.append(rows.view(len(wanted) * t.shape[0], *t.shape[1:]))
-        offset += n
-    result, it = [], iter(tensors)
-    for _, s, _ in weights:
-        result.append((next(it), None if s is None else next(it)))
-    return result
+    return _start_exchange(weights, tp, wanted, ep_group)()
+
+
+# EXPERT_PREFETCH_ENV: the next MoE layer's expert-shard exchanges, started while this layer computes;
+# (id(the next layer's w1), TP-rank position) -> the call that finishes one.
+_PREFETCHED: dict = {}
+
+
+_PEER_RANKS: dict = {}
 
 
 def _peer_ranks(ranks: list[int], experts: Any, total: int, ep_group: Any) -> list[list[int]] | None:
@@ -2025,20 +2080,49 @@ def _peer_ranks(ranks: list[int], experts: Any, total: int, ep_group: Any) -> li
     w1 = experts.w1
     if ep_group is None or callable(getattr(w1, "full_tensor", None)) or w1.shape[0] == total:
         return None
-    mine = torch.tensor(ranks, dtype=torch.int64, device=w1.device)
-    table = mine.new_empty(torch.distributed.get_world_size(ep_group) * len(ranks))
-    torch.distributed.all_gather_into_tensor(table, mine, group=ep_group)
-    table = table.view(-1, len(ranks)).tolist()
-    return None if all(row == list(ranks) for row in table) else table
+    # Every rank's TP ranks are fixed for the run: gathered once, not at every MoE layer (an all-gather over the whole
+    # expert-parallel group and a host sync, which tied every rank of both data-parallel groups together per layer).
+    key = (id(ep_group), tuple(ranks))
+    if key not in _PEER_RANKS:
+        mine = torch.tensor(ranks, dtype=torch.int64, device=w1.device)
+        table = mine.new_empty(torch.distributed.get_world_size(ep_group) * len(ranks))
+        torch.distributed.all_gather_into_tensor(table, mine, group=ep_group)
+        table = table.view(-1, len(ranks)).tolist()
+        _PEER_RANKS[key] = None if all(row == list(ranks) for row in table) else table
+    return _PEER_RANKS[key]
+
+
+_EXPERT_STATS_LOGGED = [-1]
+
+
+def _log_expert_stats(x: torch.Tensor, ids: torch.Tensor, rank: int, w13: torch.Tensor, w2: torch.Tensor) -> None:
+    """Debug (:data:`EXPERT_STATS_ENV`): the first MoE layer's routed-expert inputs of the call on this rank."""
+    import logging
+
+    counts = torch.bincount(ids.reshape(-1).long(), minlength=1)
+    top = torch.topk(counts, min(5, counts.numel()))
+    logging.getLogger(__name__).warning(
+        "vllm_aligned expert stats: rank=%d call=%d tp_rank=%d tokens=%d pairs=%d experts_used=%d top=%s "
+        "w13=%s/%s/%s w2=%s/%s/%s", torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+        _CALL["index"], rank, x.shape[0], ids.numel(), int((counts > 0).sum()),
+        list(zip(top.indices.tolist(), top.values.tolist())), tuple(w13.shape), w13.stride(), w13.is_contiguous(),
+        tuple(w2.shape), w2.stride(), w2.is_contiguous())  # fmt: skip
+
+
+def _expert_weights(experts: Any) -> list[tuple[torch.Tensor, torch.Tensor | None, int]]:
+    """The ``(weight, scale, shard dim)`` triples :func:`_exchanged_shards` moves for one MoE layer's experts."""
+    scales = [getattr(experts, f"{w}_scale_inv", None) for w in ("w1", "w2", "w3")]
+    return [(experts.w1, scales[0], 1), (experts.w3, scales[2], 1), (experts.w2, scales[1], 2)]
 
 
 def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group: Any, tp: int, top_k: int,
-                          limit: float, ranks=None, rows: int = 0) -> tuple[torch.Tensor, ...]:  # fmt: skip
+                          limit: float, ranks=None, rows: int = 0, prefetch: Any = None) -> tuple[torch.Tensor, ...]:  # fmt: skip
     """Each tensor-parallel rank's routed-expert output: vLLM's Triton experts on that rank's shard of every expert's
     ``gate``/``up`` rows and ``down`` columns, the experts gathered from every expert-parallel rank, one tensor-parallel
     rank's shard at a time. ``ranks``: only those, which may differ between the expert-parallel ranks (the same number
     on each). ``rows``: the kernel runs at most that many tokens a call (each token's row is computed on its own); vLLM's
-    workspace, which keeps its largest size, grows with the tokens of a call."""
+    workspace, which keeps its largest size, grows with the tokens of a call. ``prefetch``: the next MoE layer's experts,
+    whose shard exchange starts once this layer has its own (every rank runs the layers, so the exchanges, in order)."""
     scales = [getattr(experts, f"{w}_scale_inv", None) for w in ("w1", "w2", "w3")]
     peers = None if ranks is None else _peer_ranks(ranks, experts, total, ep_group)
     out = []
@@ -2046,19 +2130,26 @@ def _routed_experts_ranks(x, weights, ids, *, experts: Any, total: int, ep_group
         with _phase("moe.gather_experts"):
             if peers is not None:
                 wanted = [row[i] for row in peers]
-                (w1_r, s1_r), (w3_r, s3_r), (w2_r, s2_r) = _exchanged_shards(
-                    [(experts.w1, scales[0], 1), (experts.w3, scales[2], 1), (experts.w2, scales[1], 2)],
-                    tp, wanted, ep_group)  # fmt: skip
+                finish = _PREFETCHED.pop((id(experts.w1), i), None)
+                if finish is None:
+                    finish = _start_exchange(_expert_weights(experts), tp, wanted, ep_group)
+                (w1_r, s1_r), (w3_r, s3_r), (w2_r, s2_r) = finish()
+                if prefetch is not None:
+                    _PREFETCHED[(id(prefetch.w1), i)] = _start_exchange(_expert_weights(prefetch), tp, wanted, ep_group)
             else:
                 (w1_r, s1_r), (w3_r, s3_r) = (_gathered_shard(getattr(experts, w), s, tp, rank, 1, total, ep_group)
                                               for w, s in (("w1", scales[0]), ("w3", scales[2])))  # fmt: skip
                 w2_r, s2_r = _gathered_shard(experts.w2, scales[1], tp, rank, 2, total, ep_group)
         w13 = torch.cat([w1_r, w3_r], dim=1)
         w13_scale = None if s1_r is None else torch.cat([s1_r, s3_r], dim=1)
+        if os.environ.get(EXPERT_STATS_ENV) == "1" and _EXPERT_STATS_LOGGED[0] != _CALL["index"]:
+            _EXPERT_STATS_LOGGED[0] = _CALL["index"]
+            _log_expert_stats(x, ids, rank, w13, w2_r)
         step = rows if 0 < rows < x.shape[0] else max(x.shape[0], 1)
-        out.append(torch.cat([_routed_experts_kernel(x[a : a + step], weights[a : a + step], ids[a : a + step], w13,
-                                                     w13_scale, w2_r, s2_r, top_k=top_k, limit=limit)
-                              for a in range(0, max(x.shape[0], 1), step)]))  # fmt: skip
+        with _phase("moe.experts"):
+            out.append(torch.cat([_routed_experts_kernel(x[a : a + step], weights[a : a + step], ids[a : a + step],
+                                                         w13, w13_scale, w2_r, s2_r, top_k=top_k, limit=limit)
+                                  for a in range(0, max(x.shape[0], 1), step)]))  # fmt: skip
     return tuple(out)
 
 
@@ -2084,8 +2175,10 @@ def _sequence_parallel_moe(mlp: Any, x: torch.Tensor, weights: torch.Tensor, ids
     mine = owned(me)
     routed = _routed_experts_ranks(xs, ws, idss, experts=mlp.experts, total=config.n_routed_experts,
                                    ep_group=ep_group, tp=tp, top_k=config.num_experts_per_tok,
-                                   limit=config.swiglu_limit, ranks=mine, rows=ctx.sp_chunk)  # fmt: skip
-    shared = shared_expert_partials(mlp.shared_expert, xs, config.swiglu_limit, tp, ranks=mine)
+                                   limit=config.swiglu_limit, ranks=mine, rows=ctx.sp_chunk,
+                                   prefetch=(getattr(ctx, "next_experts", None) or {}).get(id(mlp.experts)))  # fmt: skip
+    with _phase("moe.shared"):
+        shared = shared_expert_partials(mlp.shared_expert, xs, config.swiglu_limit, tp, ranks=mine)
     with _phase("moe.sp_route"):
         return _route_partials(group, {r: s + p for r, s, p in zip(mine, shared, routed)}, owned, spans_of, tp,
                                ctx.sp_chunk, ctx.shard)  # fmt: skip
@@ -2236,6 +2329,10 @@ def aligned_hidden(backbone: Any, input_ids: torch.Tensor, config: Any, ctx: Any
     """
     embeds = ops.tensor_parallel_embedding(backbone.embed_tokens(input_ids.reshape(-1)), getattr(ctx, "tp", 1))
     streams = embeds.unsqueeze(1).expand(-1, config.hc_mult, -1).contiguous()
+    _PREFETCHED.clear()
+    if os.environ.get(EXPERT_PREFETCH_ENV) == "1":
+        moe_experts = [layer.mlp.experts for layer in backbone.layers if hasattr(layer.mlp, "experts")]
+        ctx.next_experts = {id(e): n for e, n in zip(moe_experts, moe_experts[1:])}
     for layer in backbone.layers:
         if not torch.is_grad_enabled():  # nothing to park for a backward
             streams = aligned_layer(layer, streams, config, ctx)

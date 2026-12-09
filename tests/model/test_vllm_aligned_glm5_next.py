@@ -1272,6 +1272,49 @@ def test_rows_exchange_through_an_uneven_all_to_all_between_processes():
     assert failures.empty(), failures.get()
 
 
+def _gloo_prefetch(rank: int, size: int, port: int, failures) -> None:
+    import os
+
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _exchanged_shards
+    from arctic_platform.model.implementations.vllm_aligned.glm5_next import _start_exchange
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.distributed.init_process_group("gloo", rank=rank, world_size=size)
+    try:
+        group = torch.distributed.group.WORLD
+        # two layers' local experts ([2 experts, 4 rows, 6 cols] and their down [2, 6, 4]), different per rank
+        layers = [[(torch.arange(48).float().view(2, 4, 6) + 100 * rank + 1000 * k, None, 1),
+                   (torch.arange(48).float().view(2, 6, 4) - 100 * rank - 1000 * k, None, 2)] for k in range(2)]  # fmt: skip
+        wanted = [r % 2 for r in range(size)]  # rank r wants TP shard r % 2 of every expert
+        want = [_exchanged_shards(weights, 2, wanted, group) for weights in layers]
+        first = _start_exchange(layers[0], 2, wanted, group)
+        second = _start_exchange(layers[1], 2, wanted, group)  # the next layer's, started before the first finishes
+        for got, expected in zip([first(), second()], want, strict=True):
+            for (a, _), (b, _) in zip(got, expected, strict=True):
+                if not torch.equal(a, b):
+                    failures.put((rank, a.tolist(), b.tolist()))
+    except Exception as error:  # noqa: BLE001
+        failures.put((rank, repr(error)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_prefetched_expert_exchanges_return_the_synchronous_shards():
+    import socket
+
+    import pytest
+    import torch.multiprocessing as mp
+
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("no gloo backend")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    failures = mp.get_context("spawn").SimpleQueue()
+    mp.start_processes(_gloo_prefetch, args=(2, port, failures), nprocs=2, start_method="spawn")
+    assert failures.empty(), failures.get()
+
+
 def test_row_graph_takes_the_exact_values_and_the_stock_gradient_at_the_exact_inputs():
     import types
 
