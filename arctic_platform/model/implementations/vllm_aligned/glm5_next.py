@@ -3046,6 +3046,7 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
 
     loss_mask = kwargs.pop(LOSS_MASK_KWARG, None)
     plan = kwargs.pop(PLAN_KWARG, None)
+    _register_expert_replicas(self)
     if not dss_compute_logprobs:
         return self._vllm_aligned_stock_forward(
             input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids, labels=labels, **kwargs
@@ -3098,6 +3099,37 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
 
 
 _PLAN_CALLS = [0]
+
+
+def _register_expert_replicas(model: Any) -> None:
+    """Register every MoE layer with its online expert-replica manager (``expert_replicas``) in forward order, once.
+
+    A manager replans when its first registered layer starts a graph-building forward, and layers register on their
+    first such call. The exact_ckpt backward recomputes the stock layers last layer first, so left to itself the last
+    layer registers first: a later stock forward (a call with no planned turn) then replans at its last layer, after
+    the others used the old plan, and their recompute runs the new one (CheckpointError: different shapes)."""
+    from arctic_platform.model.implementations.moe.distributed.expert_parallel import get_ep_group
+    from arctic_platform.model.implementations.moe.expert_replicas import manager_for
+    from arctic_platform.model.implementations.moe.expert_replicas import replica_spares
+    from arctic_platform.model.implementations.moe.layers.moe import _unwrap_experts
+    from arctic_platform.model.implementations.moe.ultraep_replicas import frozen_quantized
+
+    if getattr(model, "_vllm_aligned_replicas_ordered", False):
+        return
+    model._vllm_aligned_replicas_ordered = True
+    if not replica_spares():
+        return
+    for layer in model.model.language_model.layers:
+        moe = getattr(layer, "mlp", None)
+        if moe is None or not hasattr(moe, "_replica_manager") or moe._replica_manager is not None:
+            continue
+        experts = _unwrap_experts(moe.experts)
+        group = get_ep_group(experts)
+        if group is None or frozen_quantized(experts):
+            continue
+        moe._replica_manager = manager_for(group)
+        moe._replica_counts = torch.zeros(experts.num_experts, dtype=torch.long, device=next(experts.parameters()).device)
+        moe._replica_index = moe._replica_manager.register(moe)
 
 
 def _any_rank(flag: bool) -> bool:

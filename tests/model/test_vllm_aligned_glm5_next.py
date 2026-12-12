@@ -1442,3 +1442,29 @@ def test_exact_ckpt_runs_only_the_checkpointed_exact_forward_and_falls_back_like
                                        vllm_aligned_plan=stale)["logprobs"]  # fmt: skip
     assert len(calls) == count and stock_calls == [True]
     assert torch.equal(out.detach(), scale.detach() * labels.float())
+
+
+def test_expert_replica_layers_register_in_forward_order_once(monkeypatch):
+    """The replica manager replans at its first registered layer, so the MoE layers register in forward order."""
+    import types
+
+    from arctic_platform.model.implementations.moe import expert_replicas
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    monkeypatch.setattr(expert_replicas, "_configured_spares", 2)
+    group = object()
+    monkeypatch.setattr(expert_replicas, "_MANAGERS", {})
+
+    def moe():
+        experts = torch.nn.Linear(1, 1)
+        experts.num_experts, experts._ep_group = 4, group
+        return types.SimpleNamespace(experts=experts, _replica_manager=None, _replica_counts=None, _replica_index=-1)
+
+    layers = [types.SimpleNamespace(mlp=moe()) for _ in range(3)] + [types.SimpleNamespace()]
+    model = types.SimpleNamespace(model=types.SimpleNamespace(language_model=types.SimpleNamespace(layers=layers)))
+    glm5_next._register_expert_replicas(model)
+    glm5_next._register_expert_replicas(model)
+    manager = expert_replicas.manager_for(group)
+    assert manager.layers == [layer.mlp for layer in layers[:3]]
+    assert [layer.mlp._replica_index for layer in layers[:3]] == [0, 1, 2]
+    assert all(layer.mlp._replica_counts.shape == (4,) for layer in layers[:3])
