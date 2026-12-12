@@ -577,8 +577,13 @@ def _stock_weighted_loss(model, sequences, weights):
     return total
 
 
-def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, monkeypatch):
+@pytest.mark.parametrize("checkpoint", ["1", "0"])
+def test_gradient_is_the_stock_models_gradient_on_packed_sequences(fake_vllm, monkeypatch, checkpoint):
     import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
+
+    from arctic_platform.model.implementations.vllm_aligned.qwen3_5 import CHECKPOINT_ENV
+
+    monkeypatch.setenv(CHECKPOINT_ENV, checkpoint)
 
     # The stock chunked rule's fp32 algorithm moves the tiny A_log/dt_bias gradients by ~0.2%; its recurrent form
     # computes the same function the way the fake kernels do.

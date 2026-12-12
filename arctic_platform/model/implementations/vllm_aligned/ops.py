@@ -73,6 +73,47 @@ def _batch_invariant():
     return batch_invariant
 
 
+# Comma-separated call indices: rank 0 runs torch.profiler from each such aligned forward's start to the next one's
+# (its forward and backward) and logs the wall time and the top operations by device and by host time.
+TORCH_PROFILE_ENV = "ARCTIC_VLLM_ALIGNED_TORCH_PROFILE"
+_PROFILED_CALL = {"index": -1, "tokens": 0, "start": 0.0, "prof": None}
+
+
+def profile_call(tokens: int) -> None:
+    """Count one aligned forward of ``tokens`` tokens, ending and starting the captures :data:`TORCH_PROFILE_ENV` asks for."""
+    wanted = {int(i) for i in os.environ.get(TORCH_PROFILE_ENV, "").split(",") if i.strip()}
+    if not wanted or (torch.distributed.is_initialized() and torch.distributed.get_rank() != 0):
+        return
+    import json
+    import logging
+    import time
+
+    call = _PROFILED_CALL
+    prof = call["prof"]
+    if prof is not None:
+        torch.cuda.synchronize()
+        prof.__exit__(None, None, None)
+        wall_ms = (time.perf_counter() - call["start"]) * 1000
+
+        def top(key: str, n: int) -> list[dict]:
+            rows = [{"name": e.key[:90], "ms": round(getattr(e, key, 0) / 1000, 2), "calls": e.count}
+                    for e in prof.key_averages()]  # fmt: skip
+            return sorted(rows, key=lambda r: -r["ms"])[:n]
+
+        logging.getLogger(__name__).warning(
+            "vllm_aligned profile: call=%d tokens=%d wall_ms=%.1f device=%s host=%s", call["index"], call["tokens"],
+            wall_ms, json.dumps(top("device_time_total", 40)), json.dumps(top("self_cpu_time_total", 25)),
+        )  # fmt: skip
+        call["prof"] = None
+    call["index"] += 1
+    if call["index"] in wanted:
+        torch.cuda.synchronize()
+        prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                  torch.profiler.ProfilerActivity.CUDA])  # fmt: skip
+        prof.__enter__()
+        call.update(prof=prof, tokens=int(tokens), start=time.perf_counter())
+
+
 # "1": the bf16 linears and LM head on cuBLASLt, as the sampler runs them with ARCTIC_GLM5_CUBLASLT_LINEAR=1. Needs
 # CUBLASLT_WORKSPACE_SIZE=1 from the process's start (no split-K, so the same bits at every row count).
 CUBLASLT_ENV = "ARCTIC_VLLM_ALIGNED_CUBLASLT"
