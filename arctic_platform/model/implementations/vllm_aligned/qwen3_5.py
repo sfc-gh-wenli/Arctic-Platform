@@ -50,7 +50,6 @@ after the first are checkpointed in pairs when gradients are enabled.
 from __future__ import annotations
 
 import math
-import os
 import types
 from dataclasses import dataclass
 from typing import Any
@@ -68,8 +67,6 @@ LOSS_MASK_KWARG = "vllm_aligned_loss_mask"
 # A checkpoint boundary holds both the hidden stream and the residual, so layers are checkpointed in pairs to keep the
 # saved activations at the size of a stock per-layer checkpoint.
 _LAYERS_PER_CHECKPOINT = 2
-# "0": no decoder-layer checkpointing, trading memory for the recompute (the numbers are the same either way).
-CHECKPOINT_ENV = "ARCTIC_VLLM_ALIGNED_CHECKPOINT"
 _KERNEL_BLOCK_ALIGNMENT = 16
 
 
@@ -867,10 +864,9 @@ def aligned_logprobs(
 
     ``plan`` is a :mod:`~arctic_platform.model.implementations.vllm_aligned.turn_plan` plan, ``[..., tokens, K,
     3]``: each row is then replayed request by request, and ``trained`` is not used. With gradients enabled the
-    decoder layers after the first are checkpointed in pairs (unless :data:`CHECKPOINT_ENV` is ``0``); a recompute
-    reruns the same kernels, so it reproduces the forward exactly.
+    decoder layers after the first are checkpointed in pairs when the backbone has gradient checkpointing on (the
+    job's ``activation_checkpointing``); a recompute reruns the same kernels, so it reproduces the forward exactly.
     """
-    ops.profile_call(input_ids.numel())
     backbone = model.model
     geometry: _Geometry = model._vllm_aligned_geometry
     sp_group = getattr(model, "_vllm_aligned_sp_group", None)
@@ -921,7 +917,7 @@ def aligned_logprobs(
     )
     layers = list(backbone.layers)
     hidden, residual = _decoder_layer(layers[0], hidden, None, ctx)
-    checkpoint = torch.is_grad_enabled() and os.environ.get(CHECKPOINT_ENV) != "0"
+    checkpoint = torch.is_grad_enabled() and getattr(backbone, "gradient_checkpointing", True)
     for start in range(1, len(layers), _LAYERS_PER_CHECKPOINT):
         group = layers[start : start + _LAYERS_PER_CHECKPOINT]
         if checkpoint:
