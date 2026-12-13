@@ -534,10 +534,10 @@ class _DirectParamWriter:
         aliases: dict[str, torch.Tensor] = {}
         destination_aliases: dict[str, str] = {}
         for name, view in self._views.items():
-            alias = self._strip_routed_experts_module(name)
-            if alias != name and alias not in self._views:
-                aliases[alias] = view
-                destination_aliases[alias] = self._destinations[name]
+            for alias in (self._strip_routed_experts_module(name), self._transformers_fused_experts_name(name)):
+                if alias != name and alias not in self._views:
+                    aliases[alias] = view
+                    destination_aliases[alias] = self._destinations[name]
         self._views.update(aliases)
         self._destinations.update(destination_aliases)
 
@@ -554,6 +554,16 @@ class _DirectParamWriter:
     @staticmethod
     def _strip_routed_experts_module(sf_key: str) -> str:
         return sf_key.replace(".experts.routed_experts.", ".experts.")
+
+    @staticmethod
+    def _transformers_fused_experts_name(name: str) -> str:
+        """The name transformers 5 gives a ``FusedMoE`` weight: it keeps each layer's experts fused in vLLM's own
+        layout (``gate_up_proj [E, 2I, H]``, gate rows first, and ``down_proj [E, H, I]``), e.g. Qwen3-MoE."""
+        for vllm_leaf, hf_leaf in ((".experts.w13_weight", ".experts.gate_up_proj"),
+                                   (".experts.w2_weight", ".experts.down_proj")):  # fmt: skip
+            if name.endswith(vllm_leaf):
+                return name[: -len(vllm_leaf)] + hf_leaf
+        return name
 
     @staticmethod
     def _strip_checkpoint_wrapper(sf_key: str) -> str:
