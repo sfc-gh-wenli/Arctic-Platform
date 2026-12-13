@@ -534,7 +534,8 @@ class _DirectParamWriter:
         aliases: dict[str, torch.Tensor] = {}
         destination_aliases: dict[str, str] = {}
         for name, view in self._views.items():
-            for alias in (self._strip_routed_experts_module(name), self._transformers_fused_experts_name(name)):
+            stripped = self._strip_routed_experts_module(name)
+            for alias in (stripped, self._transformers_fused_experts_name(stripped)):
                 if alias != name and alias not in self._views:
                     aliases[alias] = view
                     destination_aliases[alias] = self._destinations[name]
