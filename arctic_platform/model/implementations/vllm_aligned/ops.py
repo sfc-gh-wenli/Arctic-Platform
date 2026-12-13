@@ -80,7 +80,9 @@ CUBLASLT_ENV = "ARCTIC_VLLM_ALIGNED_CUBLASLT"
 
 def _bi_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
     """The sampler's batch-invariant bf16 linear: vLLM's Triton persistent matmul, or cuBLASLt (:data:`CUBLASLT_ENV`)."""
-    if os.environ.get(CUBLASLT_ENV) == "1":
+    if os.environ.get(CUBLASLT_ENV) == "1" and weight.shape[0] != 1:
+        # A one-column output stays on the Triton matmul, as the sampler's cuBLASLt patch keeps it
+        # (arctic_platform.inference.vllm.cublaslt_linear): cuBLASLt's kernel for it is not batch-invariant.
         if os.environ.get("CUBLASLT_WORKSPACE_SIZE") != "1":
             raise RuntimeError(f"{CUBLASLT_ENV}=1 needs CUBLASLT_WORKSPACE_SIZE=1 in the trainer's environment")
         torch.backends.cuda.preferred_blas_library(backend="cublaslt")
