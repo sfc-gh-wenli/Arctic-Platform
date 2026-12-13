@@ -686,15 +686,9 @@ def _cublaslt_linear() -> None:
     (``CUBLASLT_WORKSPACE_SIZE=1``), which rules out split-K: every row then has the same bits at every row count on
     GLM-5.3-Flash's TP 8 shapes (checked at 1-1024 rows and every 13th to 16384), 1.3-4x faster. Different bits from
     the Triton matmul, so the trainer has to match it (``ARCTIC_VLLM_ALIGNED_CUBLASLT=1``)."""
-    import torch.nn.functional as F
-    from vllm.model_executor.layers import linear
-    from vllm.model_executor.layers import vocab_parallel_embedding
+    from arctic_platform.inference.vllm.cublaslt_linear import apply_cublaslt_linear
 
-    torch.backends.cuda.preferred_blas_library(backend="cublaslt")
-    linear.UnquantizedLinearMethod.apply = lambda self, layer, x, bias=None: F.linear(x, layer.weight, bias)
-    vocab_parallel_embedding.UnquantizedEmbeddingMethod.apply = (
-        lambda self, layer, x, bias=None: F.linear(x, layer.weight, bias)
-    )
+    apply_cublaslt_linear()
 
 
 PREFILL_INTERVAL_ENV = "ARCTIC_GLM5_PREFILL_INTERVAL"
