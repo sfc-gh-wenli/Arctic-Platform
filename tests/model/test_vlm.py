@@ -146,13 +146,25 @@ def test_cosmos3_omni_from_transformers_resolves_its_vision_tower():
     config = transformers.AutoConfig.for_model(
         "cosmos3_omni",
         text_config={
-            "model_type": "qwen3_vl_text", "vocab_size": 64, "hidden_size": 32, "intermediate_size": 64,
-            "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
+            "model_type": "qwen3_vl_text",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
             "rope_scaling": {"mrope_interleaved": True, "mrope_section": [2, 1, 1], "rope_type": "default"},
         },
         vision_config={
-            "model_type": "qwen3_vl", "depth": 1, "hidden_size": 16, "intermediate_size": 32, "num_heads": 2,
-            "out_hidden_size": 32, "num_position_embeddings": 16, "deepstack_visual_indexes": [0],
+            "model_type": "qwen3_vl",
+            "depth": 1,
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "out_hidden_size": 32,
+            "num_position_embeddings": 16,
+            "deepstack_visual_indexes": [0],
         },
     )
     model = transformers.AutoModelForImageTextToText.from_config(config, dtype=torch.float32)
