@@ -3126,10 +3126,16 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
         # that computes no position: its logprobs are the stock forward's. Every rank must agree, as the exact
         # forward's collectives span the data-parallel groups.
         computes = bool((plan[..., 0] > 0).any())
+        sp_group = getattr(self, "_vllm_aligned_sp_group", None)
+        if sp_group is not None:
+            # A sequence-parallel rank holds only its window of the call's plan, and the exact forward gathers the
+            # windows: the call computes if any window does, and then every rank keeps its window (a window that
+            # computes nothing is part of the call's plan). A rank that dropped its plan here skipped that gather.
+            computes = _any_rank(computes, sp_group)
         if not _any_rank(computes):
             return {"logprobs": stock()}
         if not computes:
-            plan = None  # other ranks run the exact forward: this one runs its plan-free one alongside
+            plan = None  # other data-parallel groups run the exact forward: this one runs its plan-free one alongside
     if mode == "exact_ckpt":
         _PLAN_CALLS[0] += 1
         return {"logprobs": exact(checkpoint=True)}
@@ -3177,13 +3183,14 @@ def _register_expert_replicas(model: Any) -> None:
         moe._replica_index = moe._replica_manager.register(moe)
 
 
-def _any_rank(flag: bool) -> bool:
-    """Whether ``flag`` holds on any rank of the default group (``flag`` alone when not distributed)."""
+def _any_rank(flag: bool, group: Any = None) -> bool:
+    """Whether ``flag`` holds on any rank of ``group``, the default group if None (``flag`` alone when not
+    distributed)."""
     if not torch.distributed.is_initialized():
         return flag
     device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
     value = torch.tensor([1 if flag else 0], dtype=torch.int32, device=device)
-    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX)
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=group)
     return bool(value.item())
 
 

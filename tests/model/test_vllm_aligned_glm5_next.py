@@ -1525,3 +1525,69 @@ def test_expert_replica_layers_register_in_forward_order_once(monkeypatch):
     assert manager.layers == [layer.mlp for layer in layers[:3]]
     assert [layer.mlp._replica_index for layer in layers[:3]] == [0, 1, 2]
     assert all(layer.mlp._replica_counts.shape == (4,) for layer in layers[:3])
+
+
+def _gloo_plan_windows(rank: int, size: int, port: int, failures) -> None:
+    import os
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    os.environ[glm5_next.PLAN_GRAD_ENV] = "exact_ckpt"
+    torch.distributed.init_process_group("gloo", rank=rank, world_size=size)
+    try:
+        # two data-parallel groups of two sequence-parallel ranks: {0, 1} and {2, 3}
+        groups = [torch.distributed.new_group([0, 1]), torch.distributed.new_group([2, 3])]
+        calls = []
+
+        def aligned_logprobs(model, input_ids, *args, plan=None, checkpoint=False, **kw):
+            calls.append(plan is not None)
+            return torch.zeros(input_ids.numel())
+
+        def stock_forward(input_ids, labels, dss_compute_logprobs, **kw):
+            calls.append("stock")
+            return {"logprobs": torch.zeros(input_ids.shape)}
+
+        glm5_next.aligned_logprobs = aligned_logprobs
+        backbone = types.SimpleNamespace(language_model=types.SimpleNamespace(layers=[]))
+        model = types.SimpleNamespace(_vllm_aligned_stock_forward=stock_forward, model=backbone,
+                                      _vllm_aligned_sp_group=groups[rank // 2])  # fmt: skip
+        input_ids, labels = torch.randint(0, 50, (1, 4)), torch.randint(0, 50, (1, 4))
+        window = torch.zeros(1, 4, 1, 3, dtype=torch.int32)  # this rank's window of the call's plan
+        computing = window.clone()
+        computing[0, :, 0, 0] = 1
+        # rank 0's window computes, rank 1's (same call) does not; the other group's call computes nothing
+        plan = computing if rank == 0 else window
+        glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
+                                     vllm_aligned_plan=plan)  # fmt: skip
+        # no rank computes: every rank takes the stock forward
+        glm5_next._causal_lm_forward(model, input_ids=input_ids, labels=labels, dss_compute_logprobs=True,
+                                     vllm_aligned_plan=window)  # fmt: skip
+        everyone = [None] * size
+        torch.distributed.all_gather_object(everyone, calls)
+        # The SP ranks of one call pass the same kind of plan (the exact forward gathers the windows over the
+        # group); the group whose call computes nothing runs the plan-free exact forward alongside.
+        want = [[True, "stock"], [True, "stock"], [False, "stock"], [False, "stock"]]
+        if everyone != want:
+            failures.put((rank, everyone, want))
+    except Exception as error:  # noqa: BLE001
+        failures.put((rank, repr(error)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_sequence_parallel_ranks_of_a_planned_call_all_keep_their_plan_windows():
+    import socket
+
+    import pytest
+    import torch.multiprocessing as mp
+
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("no gloo backend")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    failures = mp.get_context("spawn").SimpleQueue()
+    mp.start_processes(_gloo_plan_windows, args=(4, port, failures), nprocs=4, start_method="spawn")
+    assert failures.empty(), failures.get()
