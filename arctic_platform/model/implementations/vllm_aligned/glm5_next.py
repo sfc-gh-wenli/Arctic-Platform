@@ -2940,9 +2940,16 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
     through its first ``trained`` position, the tokens after it decoded; with a turn ``plan`` each row replayed
     request by request as the sampler computed it (:func:`turn_layout`), and ``trained`` not used. With
     ``checkpoint`` the gradient is the stock layers' recomputed over the packed rows
-    (:func:`_checkpointed_logprobs`)."""
+    (:func:`_checkpointed_logprobs`). The ``action_masks`` in ``kwargs`` (the sampler's grammar constraints, at the
+    rank's window positions) mask each constrained position's logits as the stock LM head does."""
     import types
 
+    masks = kwargs.get("action_masks")
+    group = getattr(model, "_vllm_aligned_sp_group", None)
+    if (plan is not None and torch.is_grad_enabled() and not checkpoint
+            and _any_sp_rank(masks is not None, group, input_ids.device)):  # fmt: skip
+        raise NotImplementedError("the action masks index the window, and a turn plan's gradient here flows through "
+                                  f"the expanded rows: with action_masks use {PLAN_GRAD_ENV}=exact_ckpt")  # fmt: skip
     backbone = model.model.language_model
     config = backbone.config
     if position_ids.dim() == 3:
@@ -2951,7 +2958,7 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
     if routes is not None:
         routes = routes.reshape(-1, *routes.shape[-2:]).to(input_ids.device)
     mode = getattr(model, "_vllm_aligned_backward", "stock")
-    group, local = getattr(model, "_vllm_aligned_sp_group", None), input_ids.numel()
+    local = input_ids.numel()
     if group is not None:
         # Each rank holds a contiguous window of the packed call; concatenated in rank order they are the call.
         routes = _gather_rank_routes(group, routes, local, input_ids.device)
@@ -3022,15 +3029,19 @@ def aligned_logprobs(model: Any, input_ids: torch.Tensor, position_ids: torch.Te
         run_backward = _stock_layer_runner(backbone, local_ids, local_positions, kwargs, ctx.replay)
     with _phase("layers"):
         hidden = aligned_hidden(backbone, local_ids, config, ctx, run_backward)
+    head = {"tensor_parallel": ctx.tp, "temperature": temperature, "fp32": model._vllm_aligned_lm_head_fp32,
+            "token_chunk_size": model._vllm_aligned_token_chunk_size}  # fmt: skip
+    if turns is not None and _any_sp_rank(masks is not None, group, hidden.device):
+        with _phase("lm_head"):
+            return _window_logprobs(model, hidden, turns.output_index, rows[2], local, chunk or tokens, group, masks,
+                                    head)  # fmt: skip
     with _phase("lm_head"):
         logprobs = ops.lm_head_logprobs(
             hidden,
             model.lm_head.weight,
             labels.reshape(-1) if shard is None else labels.reshape(-1)[shard],
-            tensor_parallel=ctx.tp,
-            temperature=temperature,
-            token_chunk_size=model._vllm_aligned_token_chunk_size,
-            fp32=model._vllm_aligned_lm_head_fp32,
+            action_masks=masks if turns is None else None,  # without a plan the rows are the rank's window
+            **head,
         )
     if turns is None:
         return logprobs
@@ -3048,8 +3059,10 @@ def _checkpointed_logprobs(model: Any, ctx: Any, local_ids: torch.Tensor, labels
     """:func:`aligned_logprobs` with the exact forward as the checkpointed one (``exact_ckpt``): the exact logprobs of
     the rank's ``local`` packed positions with the gradient of :class:`_RowGraph` over them, whose LM head is the
     aligned one on the exact final streams there. ``rows`` are the packed call's ids, positions, labels and
-    router-replay routes (or None). Positions no span computes score 0 without a gradient."""
+    router-replay routes (or None). Positions no span computes score 0 without a gradient. The ``action_masks`` in
+    ``kwargs`` index the window's positions: both LM heads score the window under them."""
     backbone, group, turns, shard = model.model.language_model, ctx.sp_group, ctx.turns, ctx.shard
+    masks = kwargs.get("action_masks")
     row_ids, row_positions, row_labels, routes = rows
     ctx.replay_topk = False  # the stock recompute selects its own
     dist = torch.distributed
@@ -3068,12 +3081,29 @@ def _checkpointed_logprobs(model: Any, ctx: Any, local_ids: torch.Tensor, labels
     streams, graph = graph.streams, None
     head = {"tensor_parallel": ctx.tp, "temperature": temperature, "fp32": model._vllm_aligned_lm_head_fp32,
             "token_chunk_size": model._vllm_aligned_token_chunk_size}  # fmt: skip
+    rejected = None
     with _phase("lm_head.rows"):
         final = ops.rms_norm(streams.mean(dim=1), backbone.norm.weight, backbone.norm.variance_epsilon, fused=False)
-        graph_logprobs = ops.lm_head_logprobs(final, model.lm_head.weight,
-                                              torch.where(index[window] >= 0, row_labels[window], -100), **head)  # fmt: skip
+        try:
+            graph_logprobs = ops.lm_head_logprobs(final, model.lm_head.weight,
+                                                  torch.where(index[window] >= 0, row_labels[window], -100),
+                                                  action_masks=masks, **head)  # fmt: skip
+        except ValueError as error:  # e.g. a label the action mask rejects: every SP rank must stop with it
+            rejected = error
+    masked, failed = masks is not None, rejected is not None
+    if group is not None:  # one all-reduce: whether any rank has masks (the branch below), whether any failed
+        flags = torch.tensor([int(masked), int(failed)], dtype=torch.int32, device=hidden.device)
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group)
+        masked, failed = bool(flags[0].item()), bool(flags[1].item())
+    if failed:
+        raise rejected or ValueError("another sequence-parallel rank of this call failed its LM head")
     if turns is None:  # the rows are the exact forward's own tokens: the same bits
         return graph_logprobs
+    if masked:
+        with torch.no_grad(), _phase("lm_head"):
+            logprobs = _window_logprobs(model, hidden, index, row_labels, local, ctx.sp_chunk or ctx.sp_tokens, group,
+                                        masks, head)  # fmt: skip
+        return logprobs + (graph_logprobs - graph_logprobs.detach())
     with torch.no_grad(), _phase("lm_head"):
         logprobs = ops.lm_head_logprobs(hidden, model.lm_head.weight,
                                         labels.reshape(-1) if shard is None else labels.reshape(-1)[shard], **head)  # fmt: skip
@@ -3081,6 +3111,29 @@ def _checkpointed_logprobs(model: Any, ctx: Any, local_ids: torch.Tensor, labels
             logprobs = _gather_rows(group, logprobs, ctx.sp_chunk, ctx.sp_tokens)
         logprobs = torch.where(index >= 0, logprobs[index.clamp(min=0)], 0.0)[window]
     return logprobs + (graph_logprobs - graph_logprobs.detach())
+
+
+def _any_sp_rank(flag: bool, group: Any, device: torch.device) -> bool:
+    """Whether ``flag`` holds on any rank of the sequence-parallel ``group`` (``flag`` alone without one)."""
+    if group is None:
+        return flag
+    value = torch.tensor([1 if flag else 0], dtype=torch.int32, device=device)
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=group)
+    return bool(value.item())
+
+
+def _window_logprobs(model: Any, hidden: torch.Tensor, index: torch.Tensor, call_labels: torch.Tensor, local: int,
+                     chunk: int, group: Any, masks: dict | None, head: dict) -> torch.Tensor:  # fmt: skip
+    """The logprobs of a planned call's exact final ``hidden`` rows (the rank's even ``chunk`` of the expanded
+    spans) at the rank's window of ``local`` packed positions, under the window's action ``masks``. The rows move to
+    the positions they score (:func:`row_exchange`, as the exact layers' rows do in :class:`_RowGraph`), so each is
+    scored where its mask is; a position that no span computes scores 0. Every rank of ``group`` must call this."""
+    dist = torch.distributed
+    rank, size = (0, 1) if group is None else (dist.get_rank(group), dist.get_world_size(group))
+    window = slice(rank * local, (rank + 1) * local)
+    rows = _to_rows(hidden, row_exchange(index, local, max(chunk, 1), rank, size), group)
+    labels = torch.where(index[window] >= 0, call_labels.reshape(-1)[window], -100)
+    return ops.lm_head_logprobs(rows, model.lm_head.weight, labels, action_masks=masks, **head)
 
 
 def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=None, labels=None, temperature=None,
