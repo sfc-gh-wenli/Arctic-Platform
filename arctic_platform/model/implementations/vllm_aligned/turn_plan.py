@@ -29,7 +29,9 @@ row, in an order where every column only reads columns before it:
   wrote. A column's prefilled and decoded positions are one run ``[H, E)``, with ``H`` a multiple of the attention
   page size and every position before ``H`` read from some column, page by page.
 * plane 1, at the column's first position ``H > 0``: ``c + 1``, the column whose GatedDeltaNet state after ``H``
-  tokens the request resumed from; that column has a chunk or decode run ending at ``H``.
+  tokens the request resumed from; that column has a chunk or decode run ending at ``H``. At a row's first position,
+  column 0: ``UNPLANNED_ROW`` where the client could not plan the row and sends it as one prefill instead (optional;
+  the trainer counts such rows, and refuses them under ``ARCTIC_VLLM_ALIGNED_REQUIRE_PLANS=1``).
 * plane 2: ``1`` where this column's logprob of the next token is the one the row returns.
 
 A position no column marks in plane 2 returns the logprob of the first column that computes it. The sampler runs a
@@ -45,6 +47,7 @@ import torch
 PLAN_KWARG = "vllm_aligned_plan"
 ABSENT, PREFILL, CHUNK_END, DECODE = 0, 1, 2, 3
 ROLE, RESUME, OUTPUT = 0, 1, 2
+UNPLANNED_ROW = -1
 
 
 @dataclass(frozen=True)

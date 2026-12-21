@@ -769,6 +769,90 @@ def test_replay_mask_takes_distinct_in_range_routes_only():
     assert replay_mask(routes, 16).tolist() == [True, False, False, False, False]
 
 
+def test_indexer_topk_is_the_same_a_row_per_chunk_as_in_one_chunk(monkeypatch):
+    import sys
+    import types
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    kpool, head_dim, n_head, hidden, q_lora, tokens = 4, 8, 2, 16, 12, 40
+
+    def expand_pools_and_append_tail(pools, seq_lens, pool_size):
+        ids = pools[:, :, None].long() * pool_size + torch.arange(pool_size)
+        ids = torch.where(pools[:, :, None] >= 0, ids, -1).flatten(1)
+        tail = (seq_lens.long() // pool_size * pool_size)[:, None] + torch.arange(pool_size - 1)
+        return torch.cat([ids, torch.where(tail < seq_lens.long()[:, None], tail, -1)], dim=1)
+
+    def mqa_logits(q, k, weights, ks, ke, width):  # each row's pools [ks, ke) from column 0
+        scores = (torch.einsum("rhd,pd->rhp", q[0].float(), k[0]) * weights[:, :, None]).sum(1)
+        out = torch.full((scores.shape[0], width), float("-inf"))
+        for row in range(scores.shape[0]):
+            out[row, : int(ke[row] - ks[row])] = scores[row, int(ks[row]) : int(ke[row])]
+        return out
+
+    kpool_ops = types.SimpleNamespace(
+        fwht128_quant_fp8=lambda q: (q.clone(), torch.ones(q.shape[0], 1)),
+        kpool_compress_and_write_cache=lambda cache, k, gate, ape, slots, **kw: (k.float().mean(1), torch.ones(len(k))),
+        expand_pools_and_append_tail=expand_pools_and_append_tail,
+    )  # fmt: skip
+    modules = {name: types.ModuleType(name) for name in (
+        "vllm", "vllm.models", "vllm.models.glm5next", "vllm.models.glm5next.nvidia", "vllm.models.glm5next.nvidia.ops",
+        "vllm.utils", "vllm.utils.deep_gemm", "arctic_platform.inference.vllm.batch_invariant_fp32_logits")}  # fmt: skip
+    modules["vllm.models.glm5next.nvidia.ops"].kpool_compress = kpool_ops
+    modules["vllm.utils.deep_gemm"].fp8_fp4_mqa_logits = mqa_logits
+    modules["arctic_platform.inference.vllm.batch_invariant_fp32_logits"].matmul_fp32_out = lambda a, b: a.float() @ b
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(glm5_next.ops, "linear_kernel", lambda x, w: x @ w.t())
+
+    gen = torch.Generator().manual_seed(0)
+    indexer = types.SimpleNamespace(
+        wq_b=types.SimpleNamespace(weight=torch.randn(n_head * head_dim, q_lora, generator=gen)),
+        wk=types.SimpleNamespace(weight=torch.randn(head_dim, hidden, generator=gen)),
+        weights_proj=types.SimpleNamespace(weight=torch.randn(n_head, hidden, generator=gen)),
+        k_norm=types.SimpleNamespace(weight=torch.ones(head_dim), bias=torch.zeros(head_dim)),
+        index_kpool_compress_gate=torch.randn(1, hidden, generator=gen), index_kpool_compress_ape=torch.zeros(kpool),
+    )  # fmt: skip
+    config = types.SimpleNamespace(index_topk=8, index_kpool=kpool, index_rope_head_dim=0, qk_rope_head_dim=0)
+    x, q_c = torch.randn(tokens, hidden, generator=gen), torch.randn(tokens, q_lora, generator=gen)
+    positions, cu_seqlens = torch.arange(tokens), torch.tensor([0, tokens])
+
+    def topk(budget_bytes: int) -> torch.Tensor:
+        monkeypatch.setenv(glm5_next.INDEXER_CHUNK_ENV, str(budget_bytes))
+        return glm5_next.indexer_topk(indexer, x, q_c, positions, cu_seqlens, config, 16)
+
+    whole = topk(4 << 30)
+    assert torch.equal(topk(1), whole)  # one row per chunk
+    assert bool((whole[8:, :11] >= 0).any()) and bool((whole[:, 11:] == -1).all())  # scored rows, -1 past the ids
+
+
+def test_rows_a_client_marks_unplanned_are_logged_and_refused_when_plans_are_required(monkeypatch, caplog):
+    import logging
+
+    import pytest
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import PREFILL
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import RESUME
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import UNPLANNED_ROW
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import parse_row
+
+    plan = torch.zeros((2, 8, 1, 3), dtype=torch.int32)
+    plan[..., 0, 0] = PREFILL
+    plan[1, 0, 0, RESUME] = UNPLANNED_ROW  # the client fell back to replaying the second row as one prefill
+    assert parse_row(plan[1], row=1, block_size=4)[0].resume_column is None
+    with caplog.at_level(logging.WARNING):
+        glm5_next._check_plan_coverage(plan)
+    assert "1 row(s) of this call trained without a turn plan" in caplog.text
+    glm5_next._check_plan_coverage(None)  # a plan-free call is fine unless plans are required
+    monkeypatch.setenv(glm5_next.REQUIRE_PLANS_ENV, "1")
+    for refused in (plan, None):
+        with pytest.raises(ValueError, match=glm5_next.REQUIRE_PLANS_ENV):
+            glm5_next._check_plan_coverage(refused)
+    plan[1, 0, 0, RESUME] = 0
+    glm5_next._check_plan_coverage(plan)
+
+
 def test_indexer_row_chunk_bounds_scores_and_keys_per_chunk():
     from arctic_platform.model.implementations.vllm_aligned.glm5_next import indexer_row_chunk
 

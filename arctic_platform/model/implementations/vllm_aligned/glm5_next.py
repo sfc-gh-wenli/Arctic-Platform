@@ -126,6 +126,9 @@ SPLITS_ENVS = {"ARCTIC_VLLM_ALIGNED_MHC_SPLITS": "ARCTIC_GLM5_MHC_SPLITS",
 # the rows from the exact input, with the exact forward's experts and its own sparse top-k. A call no rank's plan
 # computes falls back as in "stock_all".
 PLAN_GRAD_ENV = "ARCTIC_VLLM_ALIGNED_PLAN_GRAD"
+# "1": refuse a logprob call without a turn plan, or with a row its client marked unplanned (turn_plan.UNPLANNED_ROW),
+# instead of scoring it as a plan-free forward or a one-prefill row.
+REQUIRE_PLANS_ENV = "ARCTIC_VLLM_ALIGNED_REQUIRE_PLANS"
 PLAN_COMPARE_CALLS = 2
 # "size:interleave": the sampler's decode context parallelism (decode_context_parallel_size and
 # cp_kv_cache_interleave_size, its comm backend "a2a"); sparse MLA then attends per KV shard and merges as it does
@@ -1150,23 +1153,24 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
     seq_of_token = torch.repeat_interleave(torch.arange(lengths.numel(), device=x.device), lengths)[long_tokens]
     ks = pool_starts[seq_of_token].to(torch.int32)
     ke = ks + ((query_positions[long_rows] + 1) // kpool).to(torch.int32)
-    pool_topk = torch.empty((long_rows.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
     step = indexer_row_chunk(k_pool.shape[0], int(os.environ.get(INDEXER_CHUNK_ENV, 4 << 30)))
-    for first_row in range(0, long_rows.numel(), step):  # the [rows, pools] scores and keys, a chunk of rows at a time
+    # A chunk of rows at a time, through to their token ids: the [rows, pools] scores, the top pools, their sort and
+    # expansion are each row's own, and the whole call's at once outgrew the GPU at 524k tokens.
+    for first_row in range(0, long_rows.numel(), step):
         part = slice(first_row, first_row + step)
         rows_part = long_rows[part]
         row_ends = ke[part] - ks[part]  # each row's logits start at column 0
         logits = fp8_fp4_mqa_logits((q_fp8[rows_part], None), (k_pool, k_scale), weights[rows_part], ks[part],
                                     ke[part], int(row_ends.max()))  # fmt: skip
-        deterministic_topk(logits, torch.zeros_like(row_ends), row_ends, topk_tokens // kpool, pool_topk[part])
+        pool_topk = torch.empty((rows_part.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
+        deterministic_topk(logits, torch.zeros_like(row_ends), row_ends, topk_tokens // kpool, pool_topk)
         del logits
-    # the sampler sorts each row's pools ascending before the expansion (sparse_topk_order); sorting is idempotent
-    pools = sort_topk_ids(pool_topk.to(torch.int64))
-    expanded = kpool_ops.expand_pools_and_append_tail(pools, (query_positions[long_rows] + 1).to(torch.int32),
-                                                      kpool)  # fmt: skip
-    rows = torch.full((long_rows.numel(), width), -1, dtype=torch.int32, device=x.device)
-    rows[:, : expanded.shape[-1]] = expanded.to(torch.int32)
-    out[long_rows] = rows
+        # the sampler sorts each row's pools ascending before the expansion (sparse_topk_order); sorting is idempotent
+        expanded = kpool_ops.expand_pools_and_append_tail(sort_topk_ids(pool_topk),
+                                                          (query_positions[rows_part] + 1).to(torch.int32), kpool)  # fmt: skip
+        rows = torch.full((rows_part.numel(), width), -1, dtype=torch.int32, device=x.device)
+        rows[:, : expanded.shape[-1]] = expanded.to(torch.int32)
+        out[rows_part] = rows
     return out
 
 
@@ -3151,6 +3155,7 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
         )
     if labels is None or input_ids is None:
         raise ValueError("dss_compute_logprobs requires input_ids and labels")
+    _check_plan_coverage(plan)
     if position_ids is None:
         position_ids = torch.arange(input_ids.shape[-1], device=input_ids.device).expand_as(input_ids)
     labels = labels.to(input_ids.device)
@@ -3203,6 +3208,23 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
 
 
 _PLAN_CALLS = [0]
+
+
+def _check_plan_coverage(plan: torch.Tensor | None) -> None:
+    """Log the rows of this rank's part of a call that the client marked unplanned; under ``REQUIRE_PLANS_ENV`` refuse
+    the call, on every rank, when any rank has such a row or no plan."""
+    import logging
+
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import RESUME
+    from arctic_platform.model.implementations.vllm_aligned.turn_plan import UNPLANNED_ROW
+
+    unplanned = 0 if plan is None else int((plan[..., 0, RESUME] == UNPLANNED_ROW).sum())
+    if unplanned:
+        logging.getLogger(__name__).warning("vllm_aligned: %d row(s) of this call trained without a turn plan "
+                                            "(marked unplanned by the client)", unplanned)  # fmt: skip
+    if os.environ.get(REQUIRE_PLANS_ENV, "0") == "1" and _any_rank(plan is None or unplanned > 0):
+        raise ValueError(f"{REQUIRE_PLANS_ENV}=1: a rank of this call has no turn plan or a row its client could not "
+                         "plan")  # fmt: skip
 
 
 def _register_expert_replicas(model: Any) -> None:
