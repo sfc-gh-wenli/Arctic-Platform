@@ -75,6 +75,7 @@ MOE_DISPATCH_ENV = "ARCTIC_VLLM_ALIGNED_MOE_DISPATCH"
 # Bytes of indexer scores and top-k keys one chunk of query rows may hold (default 4 GiB): a long call's rows are
 # scored and selected a chunk at a time. Each row's logits and top-k are its own, so the bits do not change.
 INDEXER_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_INDEXER_CHUNK_BYTES"
+MLA_QUERY_CHUNK_ENV = "ARCTIC_VLLM_ALIGNED_MLA_QUERY_CHUNK"  # query rows per sparse-MLA chunk on the no-grad forward
 # "1": each layer's input streams, and its kept mixer and MoE outputs (KEEP_OUTPUTS_ENV), wait for the backward in
 # pinned host memory instead of on the GPU (same values), as the stock trainer's activation offload keeps its
 # checkpoints: about 0.65 GB a layer of streams at 13k tokens a rank.
@@ -1084,7 +1085,7 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
     ``keys`` (``key_index``, ``key_cu``) gives each request's key positions as packed token indices (the request's own
     tokens by default); with a turn plan a request's keys before its cache hit are the tokens of the request that
     wrote them, and the returned ids are key positions. ``queries`` (packed token indices) limits the rows to those
-    tokens' queries; the keys are still every token's.
+    tokens' queries, and ``q_c`` is then those queries' rows; the keys are still every token's.
 
     A token whose position is below ``index_topk`` gets its causal row (every earlier token). The others score the
     request's complete pools (``(pos + 1) // index_kpool`` of them) as the sampler's prefill does: ``wq_b`` and the
@@ -1114,7 +1115,7 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
         raise NotImplementedError("vLLM-aligned sparse indexer covers mla_use_nope (no rotary embedding)")
     tokens = x.shape[0]
     head_dim, n_head = indexer.wk.weight.shape[0], indexer.weights_proj.weight.shape[0]
-    x_q, q_c = (x, q_c) if queries is None else (x[queries], q_c[queries])
+    x_q = x if queries is None else x[queries]
     rows_q = q_c.shape[0]
 
     q = ops.linear_kernel(q_c, indexer.wq_b.weight).view(rows_q, n_head, head_dim)
@@ -1123,6 +1124,7 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
     k = F.layer_norm(kw[:, :head_dim].float(), (head_dim,), indexer.k_norm.weight.float(),
                      indexer.k_norm.bias.float(), INDEXER_K_NORM_EPS).to(kw.dtype)  # fmt: skip
     q_fp8, q_scale = kpool_ops.fwht128_quant_fp8(q.reshape(-1, head_dim))
+    del q, x_q  # the query rows' [heads, head_dim] and hidden copies: not read again
     q_fp8, q_scale = q_fp8.view(rows_q, n_head, head_dim), q_scale.view(rows_q, n_head, 1)
     weights = (weights.unsqueeze(-1) * q_scale * (head_dim**-0.5 * n_head**-0.5)).squeeze(-1)
     gate_score = F.linear(x, indexer.index_kpool_compress_gate)
@@ -1150,23 +1152,24 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
     seq_of_token = torch.repeat_interleave(torch.arange(lengths.numel(), device=x.device), lengths)[long_tokens]
     ks = pool_starts[seq_of_token].to(torch.int32)
     ke = ks + ((query_positions[long_rows] + 1) // kpool).to(torch.int32)
-    pool_topk = torch.empty((long_rows.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
     step = indexer_row_chunk(k_pool.shape[0], int(os.environ.get(INDEXER_CHUNK_ENV, 4 << 30)))
-    for first_row in range(0, long_rows.numel(), step):  # the [rows, pools] scores and keys, a chunk of rows at a time
+    # A chunk of rows at a time: the [rows, pools] scores, the top pools, and the token rows they expand to. Every step
+    # is per row, so the rows have the same bits for any chunk size; only the chunk's rows are ever held at once.
+    for first_row in range(0, long_rows.numel(), step):
         part = slice(first_row, first_row + step)
         rows_part = long_rows[part]
         row_ends = ke[part] - ks[part]  # each row's logits start at column 0
         logits = fp8_fp4_mqa_logits((q_fp8[rows_part], None), (k_pool, k_scale), weights[rows_part], ks[part],
                                     ke[part], int(row_ends.max()))  # fmt: skip
-        deterministic_topk(logits, torch.zeros_like(row_ends), row_ends, topk_tokens // kpool, pool_topk[part])
+        pool_topk = torch.empty((rows_part.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
+        deterministic_topk(logits, torch.zeros_like(row_ends), row_ends, topk_tokens // kpool, pool_topk)
         del logits
-    # the sampler sorts each row's pools ascending before the expansion (sparse_topk_order); sorting is idempotent
-    pools = sort_topk_ids(pool_topk.to(torch.int64))
-    expanded = kpool_ops.expand_pools_and_append_tail(pools, (query_positions[long_rows] + 1).to(torch.int32),
-                                                      kpool)  # fmt: skip
-    rows = torch.full((long_rows.numel(), width), -1, dtype=torch.int32, device=x.device)
-    rows[:, : expanded.shape[-1]] = expanded.to(torch.int32)
-    out[long_rows] = rows
+        # the sampler sorts each row's pools ascending before the expansion (sparse_topk_order); sorting is idempotent
+        seq_lens = (query_positions[rows_part] + 1).to(torch.int32)
+        expanded = kpool_ops.expand_pools_and_append_tail(sort_topk_ids(pool_topk), seq_lens, kpool)
+        rows = torch.full((rows_part.numel(), width), -1, dtype=torch.int32, device=x.device)
+        rows[:, : expanded.shape[-1]] = expanded.to(torch.int32)
+        out[rows_part] = rows
     return out
 
 
@@ -1320,53 +1323,74 @@ def mla_partials(attn: Any, x: torch.Tensor, positions: torch.Tensor, cu_seqlens
                     attn.kv_a_layernorm.weight, eps=attn.q_a_layernorm.variance_epsilon)  # fmt: skip
 
     seq_of_token = torch.repeat_interleave(torch.arange(starts.numel(), device=x.device), lengths)
+    if queries is not None:  # the call's other rows of q_c are not read again
+        q_c, seq_of_token, tokens = q_c[queries], seq_of_token[queries], queries.numel()
     with torch.no_grad():  # the selection is discrete: no gradient through the indexer
         topk = indexer_topk(attn.indexer, x, q_c, positions, cu_seqlens, config, topk_buffer_width(config), keys,
                             queries)  # fmt: skip
-    if queries is not None:
-        q_c, seq_of_token, tokens = q_c[queries], seq_of_token[queries], queries.numel()
-    if keys is None:
-        rows = torch.where(topk >= 0, topk + starts.to(torch.int32)[seq_of_token, None], topk)
-    else:
-        key_index, key_cu = keys
-        at = (key_cu[:-1].long()[seq_of_token, None] + topk.long()).clamp(0, key_index.numel() - 1)
-        rows = torch.where(topk >= 0, key_index[at].to(torch.int32), topk)
-    if record is not None:
-        record["topk"] = rows
-    valid = (topk >= 0).sum(-1).to(torch.int32)
     kv_rows = torch.cat([kv_c, k_pe], dim=-1)
     v_cache = kv_rows[:, :latent].unsqueeze(1).unsqueeze(1)
-
-    w_uk_t_all, w_uv_all = mla_kv_up_weights(attn.kv_b_proj, config)
-    q_b, q_b_lora = bf16_weight(attn.q_b_proj), lora_factors(attn.q_b_proj)
-    o, o_lora = bf16_weight(attn.o_proj), lora_factors(attn.o_proj)
-    heads_r = heads // tp
-    q_ropes, q_latents = [], []
-    for rank in ranks:
-        q_b_r = tp_shard(q_b, tp, rank)
-        q = add_lora(_linear(q_c, q_b_r), q_c, [_column_lora(q_b_lora, tp, rank)], (q_b_r.shape[0],))
-        q = q.view(tokens, heads_r, nope + rope)
-        q_nope, q_pe = q.split([nope, rope], dim=-1)
-        q_latents.append(_op(_head_bmm_kernel, "ref_head_bmm", q_nope.transpose(0, 1), tp_shard(w_uk_t_all, tp, rank)))
-        q_ropes.append(q_pe if rope else q.new_zeros((tokens, heads_r, 64)))
     if rope:
         k_cache = kv_rows[:, latent:].unsqueeze(1).unsqueeze(1)
     else:  # FA3's QV path needs a 64-wide Q/K: a zero query against the first 64 latent columns
         k_cache = v_cache[..., :64]
-    # One call over every rank's heads: FA3 gives each head the bits of the rank's own call (heads are independent),
-    # and the reference's FlashMLA pads a call's heads to 64, so per-rank calls of a few heads would each pay for 64.
+    w_uk_t_all, w_uv_all = mla_kv_up_weights(attn.kv_b_proj, config)
+    q_b, q_b_lora = bf16_weight(attn.q_b_proj), lora_factors(attn.q_b_proj)
+    o, o_lora = bf16_weight(attn.o_proj), lora_factors(attn.o_proj)
+    heads_r = heads // tp
     dcp, interleave = sampler_dcp()
-    kernel = _sparse_mla_kernel if dcp == 1 else functools.partial(_dcp_sparse_mla_kernel, topk=topk, size=dcp,
-                                                                   interleave=interleave)  # fmt: skip
-    outs = _op(kernel, "ref_sparse_mla", torch.cat(q_ropes, 1), k_cache, v_cache, torch.cat(q_latents, 1),
-               rows, valid, softmax_scale=(nope + rope) ** -0.5)  # fmt: skip
-    partials = []
-    for i, rank in enumerate(ranks):
-        out = outs[:, i * heads_r : (i + 1) * heads_r].contiguous()
-        up = _op(_head_bmm_kernel, "ref_head_bmm", out.transpose(0, 1), tp_shard(w_uv_all, tp, rank))
-        up = up.view(tokens, heads_r * value)
-        o_r = tp_shard(o, tp, rank, 1).contiguous()
-        partials.append(add_lora(_linear(up, o_r), up, [_row_lora(o_lora, tp, rank)], (o_r.shape[0],)))
+
+    def attend(part: slice) -> list[torch.Tensor]:
+        """The ``o_proj`` partials of the query rows ``part``: every step below is per row."""
+        topk_p, q_c_p, seq_p = topk[part], q_c[part], seq_of_token[part]
+        n = topk_p.shape[0]
+        if keys is None:
+            rows = torch.where(topk_p >= 0, topk_p + starts.to(torch.int32)[seq_p, None], topk_p)
+        else:
+            key_index, key_cu = keys
+            at = (key_cu[:-1].long()[seq_p, None] + topk_p.long()).clamp(0, key_index.numel() - 1)
+            rows = torch.where(topk_p >= 0, key_index[at].to(torch.int32), topk_p)
+        if record is not None:
+            record["topk"] = rows
+        valid = (topk_p >= 0).sum(-1).to(torch.int32)
+        q_ropes, q_latents = [], []
+        for rank in ranks:
+            q_b_r = tp_shard(q_b, tp, rank)
+            q = add_lora(_linear(q_c_p, q_b_r), q_c_p, [_column_lora(q_b_lora, tp, rank)], (q_b_r.shape[0],))
+            q = q.view(n, heads_r, nope + rope)
+            q_nope, q_pe = q.split([nope, rope], dim=-1)
+            q_latents.append(_op(_head_bmm_kernel, "ref_head_bmm", q_nope.transpose(0, 1),
+                                 tp_shard(w_uk_t_all, tp, rank)))  # fmt: skip
+            q_ropes.append(q_pe if rope else q.new_zeros((n, heads_r, 64)))
+        # One call over every rank's heads: FA3 gives each head the bits of the rank's own call (heads are
+        # independent), and the reference's FlashMLA pads a call's heads to 64, so per-rank calls of a few heads
+        # would each pay for 64.
+        kernel = _sparse_mla_kernel if dcp == 1 else functools.partial(_dcp_sparse_mla_kernel, topk=topk_p, size=dcp,
+                                                                       interleave=interleave)  # fmt: skip
+        outs = _op(kernel, "ref_sparse_mla", torch.cat(q_ropes, 1), k_cache, v_cache, torch.cat(q_latents, 1),
+                   rows, valid, softmax_scale=(nope + rope) ** -0.5)  # fmt: skip
+        partials = []
+        for i, rank in enumerate(ranks):
+            out = outs[:, i * heads_r : (i + 1) * heads_r].contiguous()
+            up = _op(_head_bmm_kernel, "ref_head_bmm", out.transpose(0, 1), tp_shard(w_uv_all, tp, rank))
+            up = up.view(n, heads_r * value)
+            o_r = tp_shard(o, tp, rank, 1).contiguous()
+            partials.append(add_lora(_linear(up, o_r), up, [_row_lora(o_lora, tp, rank)], (o_r.shape[0],)))
+        return partials
+
+    step = int(os.environ.get(MLA_QUERY_CHUNK_ENV, 16384))
+    if record is not None or torch.is_grad_enabled() or _DIFFERENTIABLE.get() or tokens <= step:
+        return attend(slice(0, tokens))
+    # The no-grad forward (exact_ckpt's) holds one chunk of query rows' attention at a time; the per-token kernels
+    # give each row the same bits for any chunk (the sampler's batch invariance), and only the partials stay whole.
+    partials = None
+    for first in range(0, tokens, step):
+        part = slice(first, min(first + step, tokens))
+        chunk = attend(part)
+        if partials is None:
+            partials = [p.new_empty((tokens, *p.shape[1:])) for p in chunk]
+        for whole, piece in zip(partials, chunk, strict=True):
+            whole[part] = piece
     return partials
 
 
