@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 import torch
 
 from arctic_platform.model.implementations.vllm_aligned.glm5_next import _AlignedLayer
@@ -1525,3 +1526,125 @@ def test_expert_replica_layers_register_in_forward_order_once(monkeypatch):
     assert manager.layers == [layer.mlp for layer in layers[:3]]
     assert [layer.mlp._replica_index for layer in layers[:3]] == [0, 1, 2]
     assert all(layer.mlp._replica_counts.shape == (4,) for layer in layers[:3])
+
+
+def _fake_indexer_kernels(monkeypatch):
+    """Row-independent CPU stand-ins for the indexer's vLLM kernels; ``seen`` records how many rows each sort and
+    expansion is handed."""
+    import sys
+    import types
+
+    from arctic_platform.inference.vllm import batch_invariant_fp32_logits
+    from arctic_platform.inference.vllm import sparse_topk_order
+    from arctic_platform.model.implementations.vllm_aligned import ops
+
+    seen = {"sort": [], "expand": []}
+
+    def compress(cache, k, gate, ape, slots, pool_size, head_dim, **kwargs):
+        return k.float().mean(1), torch.ones(k.shape[0])
+
+    def logits(q, kv, weights, ks, ke, width):
+        (q, _), (k_pool, _) = q, kv
+        out = torch.full((q.shape[0], width), float("-inf"))
+        for row in range(q.shape[0]):
+            keys = k_pool[int(ks[row]) : int(ke[row])]
+            out[row, : keys.shape[0]] = (weights[row, :, None] * (q[row].float() @ keys.T)).sum(0)
+        return out
+
+    def expand(pool_ids, seq_lens, pool_size):
+        seen["expand"].append(pool_ids.shape[0])
+        topk = pool_ids.shape[1] * pool_size
+        out = torch.full((pool_ids.shape[0], topk + pool_size - 1), -1, dtype=torch.int32)
+        for row in range(pool_ids.shape[0]):
+            pools = pool_ids[row][pool_ids[row] >= 0].long()
+            tokens = (pools[:, None] * pool_size + torch.arange(pool_size)).flatten()
+            out[row, : tokens.numel()] = tokens.int()
+            tail = torch.arange(int(seq_lens[row]) // pool_size * pool_size, int(seq_lens[row]))
+            out[row, topk : topk + tail.numel()] = tail.int()
+        return out
+
+    sort = sparse_topk_order.sort_topk_ids
+
+    def counted_sort(ids):
+        seen["sort"].append(ids.shape[0])
+        return sort(ids)
+
+    monkeypatch.setattr(sparse_topk_order, "sort_topk_ids", counted_sort)
+    kpool = types.SimpleNamespace(
+        fwht128_quant_fp8=lambda q: (q.float(), torch.ones(q.shape[0], 1)),
+        kpool_compress_and_write_cache=compress,
+        expand_pools_and_append_tail=expand,
+    )
+    for name in ("vllm", "vllm.models", "vllm.models.glm5next", "vllm.models.glm5next.nvidia", "vllm.utils"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "vllm.models.glm5next.nvidia.ops", types.SimpleNamespace(kpool_compress=kpool))
+    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", types.SimpleNamespace(fp8_fp4_mqa_logits=logits))
+    monkeypatch.setattr(batch_invariant_fp32_logits, "matmul_fp32_out", lambda a, b: (a.float() @ b.float()))
+    monkeypatch.setattr(ops, "linear_kernel", lambda x, w: torch.nn.functional.linear(x, w))
+    return seen
+
+
+def _indexer_call(seed=0):
+    """A two-request call (70 and 45 tokens) and a small indexer: top 16 tokens in pools of 4."""
+    import types
+
+    torch.manual_seed(seed)
+    hidden, q_lora, heads, head_dim = 24, 12, 4, 8
+    config = types.SimpleNamespace(index_topk=16, index_kpool=4)
+    indexer = types.SimpleNamespace(
+        wq_b=types.SimpleNamespace(weight=torch.randn(heads * head_dim, q_lora, dtype=torch.bfloat16)),
+        wk=types.SimpleNamespace(weight=torch.randn(head_dim, hidden, dtype=torch.bfloat16)),
+        weights_proj=types.SimpleNamespace(weight=torch.randn(heads, hidden, dtype=torch.bfloat16)),
+        k_norm=types.SimpleNamespace(weight=torch.ones(head_dim), bias=torch.zeros(head_dim)),
+        index_kpool_compress_gate=torch.randn(2, hidden, dtype=torch.bfloat16),
+        index_kpool_compress_ape=torch.zeros(4, 2),
+    )
+    lengths = torch.tensor([70, 45])
+    cu = torch.cat([torch.zeros(1, dtype=torch.long), lengths.cumsum(0)]).int()
+    positions = torch.cat([torch.arange(n) for n in lengths.tolist()])
+    x = torch.randn(int(lengths.sum()), hidden, dtype=torch.bfloat16)
+    q_c = torch.randn(x.shape[0], q_lora, dtype=torch.bfloat16)
+    return indexer, x, q_c, positions, cu, config
+
+
+@pytest.mark.parametrize("queries", [None, "every_third"])
+def test_indexer_topk_rows_have_the_same_bits_for_any_chunk_size(monkeypatch, queries):
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    _fake_indexer_kernels(monkeypatch)
+    indexer, x, q_c, positions, cu, config = _indexer_call()
+    rows = None if queries is None else torch.arange(0, x.shape[0], 3)
+    pools = int(((cu[1:] - cu[:-1]) // config.index_kpool).sum())
+    width = glm5_next.topk_buffer_width(config)
+
+    def topk(chunk_rows):
+        monkeypatch.setenv(glm5_next.INDEXER_CHUNK_ENV, str(chunk_rows * 12 * pools))
+        return glm5_next.indexer_topk(indexer, x, q_c, positions, cu, config, width, None, rows)
+
+    whole = topk(10_000)
+    assert whole.shape == (x.shape[0] if rows is None else rows.numel(), width)
+    # Independent of the scores: a long row is 4 distinct complete pools ascending, then its incomplete pool's tail.
+    for row, pos in zip(whole.tolist(), (positions if rows is None else positions[rows]).tolist(), strict=True):
+        if pos < config.index_topk:
+            continue
+        complete = (pos + 1) // 4
+        chosen = sorted({token // 4 for token in row[:16]})
+        assert len(chosen) == 4 and chosen[-1] < complete and row[:16] == [p * 4 + j for p in chosen for j in range(4)]
+        tail = list(range(complete * 4, pos + 1))
+        assert row[16:] == tail + [-1] * (width - 16 - len(tail))
+    for chunk_rows in (1, 2, 3, 7):
+        assert torch.equal(topk(chunk_rows), whole), chunk_rows
+
+
+def test_indexer_topk_sorts_and_expands_one_chunk_of_rows_at_a_time(monkeypatch):
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+
+    seen = _fake_indexer_kernels(monkeypatch)
+    indexer, x, q_c, positions, cu, config = _indexer_call()
+    pools = int(((cu[1:] - cu[:-1]) // config.index_kpool).sum())
+    monkeypatch.setenv(glm5_next.INDEXER_CHUNK_ENV, str(5 * 12 * pools))  # five rows per chunk
+    glm5_next.indexer_topk(indexer, x, q_c, positions, cu, config, glm5_next.topk_buffer_width(config))
+
+    long_rows = int((positions >= config.index_topk).sum())
+    assert sum(seen["sort"]) == sum(seen["expand"]) == long_rows  # every long row, once
+    assert max(seen["sort"]) <= 5 and max(seen["expand"]) <= 5  # the sort's int64 indices scale with the chunk

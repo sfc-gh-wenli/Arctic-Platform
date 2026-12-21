@@ -1123,6 +1123,7 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
     k = F.layer_norm(kw[:, :head_dim].float(), (head_dim,), indexer.k_norm.weight.float(),
                      indexer.k_norm.bias.float(), INDEXER_K_NORM_EPS).to(kw.dtype)  # fmt: skip
     q_fp8, q_scale = kpool_ops.fwht128_quant_fp8(q.reshape(-1, head_dim))
+    del q, x_q, q_c  # the query rows' [heads, head_dim], hidden and q_lora copies: not read again
     q_fp8, q_scale = q_fp8.view(rows_q, n_head, head_dim), q_scale.view(rows_q, n_head, 1)
     weights = (weights.unsqueeze(-1) * q_scale * (head_dim**-0.5 * n_head**-0.5)).squeeze(-1)
     gate_score = F.linear(x, indexer.index_kpool_compress_gate)
@@ -1150,23 +1151,24 @@ def indexer_topk(indexer: Any, x: torch.Tensor, q_c: torch.Tensor, positions: to
     seq_of_token = torch.repeat_interleave(torch.arange(lengths.numel(), device=x.device), lengths)[long_tokens]
     ks = pool_starts[seq_of_token].to(torch.int32)
     ke = ks + ((query_positions[long_rows] + 1) // kpool).to(torch.int32)
-    pool_topk = torch.empty((long_rows.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
     step = indexer_row_chunk(k_pool.shape[0], int(os.environ.get(INDEXER_CHUNK_ENV, 4 << 30)))
-    for first_row in range(0, long_rows.numel(), step):  # the [rows, pools] scores and keys, a chunk of rows at a time
+    # A chunk of rows at a time: the [rows, pools] scores, the top pools, and the token rows they expand to. Every step
+    # is per row, so the rows have the same bits for any chunk size; only the chunk's rows are ever held at once.
+    for first_row in range(0, long_rows.numel(), step):
         part = slice(first_row, first_row + step)
         rows_part = long_rows[part]
         row_ends = ke[part] - ks[part]  # each row's logits start at column 0
         logits = fp8_fp4_mqa_logits((q_fp8[rows_part], None), (k_pool, k_scale), weights[rows_part], ks[part],
                                     ke[part], int(row_ends.max()))  # fmt: skip
-        deterministic_topk(logits, torch.zeros_like(row_ends), row_ends, topk_tokens // kpool, pool_topk[part])
+        pool_topk = torch.empty((rows_part.numel(), topk_tokens // kpool), dtype=torch.int32, device=x.device)
+        deterministic_topk(logits, torch.zeros_like(row_ends), row_ends, topk_tokens // kpool, pool_topk)
         del logits
-    # the sampler sorts each row's pools ascending before the expansion (sparse_topk_order); sorting is idempotent
-    pools = sort_topk_ids(pool_topk.to(torch.int64))
-    expanded = kpool_ops.expand_pools_and_append_tail(pools, (query_positions[long_rows] + 1).to(torch.int32),
-                                                      kpool)  # fmt: skip
-    rows = torch.full((long_rows.numel(), width), -1, dtype=torch.int32, device=x.device)
-    rows[:, : expanded.shape[-1]] = expanded.to(torch.int32)
-    out[long_rows] = rows
+        # the sampler sorts each row's pools ascending before the expansion (sparse_topk_order); sorting is idempotent
+        seq_lens = (query_positions[rows_part] + 1).to(torch.int32)
+        expanded = kpool_ops.expand_pools_and_append_tail(sort_topk_ids(pool_topk), seq_lens, kpool)
+        rows = torch.full((rows_part.numel(), width), -1, dtype=torch.int32, device=x.device)
+        rows[:, : expanded.shape[-1]] = expanded.to(torch.int32)
+        out[rows_part] = rows
     return out
 
 
