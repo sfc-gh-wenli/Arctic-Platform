@@ -16,6 +16,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from arctic_platform.debug import phase_timer
+
 from ..config import DISPATCH_EP_BACKENDS
 from ..config import EPCommBackend
 from ..distributed.combine_replay import CombineReplay
@@ -1446,6 +1448,7 @@ class MoE(nn.Module):
         plan = manager.plans[self._replica_index]
         return plan if plan is not None and plan.active else None
 
+    @phase_timer.timed("moe")
     def forward(
         self,
         x: torch.Tensor,

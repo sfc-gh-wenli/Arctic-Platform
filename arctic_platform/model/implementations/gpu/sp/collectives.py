@@ -19,6 +19,8 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from arctic_platform.debug import phase_timer
+
 # Bounds the fp32 packed gradient each gather backward reduce-scatters at once.
 _GATHER_BACKWARD_CHUNK_BYTES = 256 * 1024 * 1024
 
@@ -27,6 +29,7 @@ class _SeqAllToAll(torch.autograd.Function):
     """Swap a sharded tensor dimension for another dimension across an SP group."""
 
     @staticmethod
+    @phase_timer.timed("sp_a2a")
     def forward(ctx, group, tensor, scatter_dim, gather_dim):
         ctx.group = group
         ctx.scatter_dim = scatter_dim
@@ -46,6 +49,7 @@ class _SeqAllToAll(torch.autograd.Function):
         return torch.cat(output_chunks, dim=gather_dim)
 
     @staticmethod
+    @phase_timer.timed("sp_a2a_grad")
     def backward(ctx, grad):
         if ctx.world_size == 1:
             return None, grad, None, None
@@ -70,6 +74,7 @@ class _GatherSequence(torch.autograd.Function):
     """All-gather along dim 1; the backward sums the ranks' gradients in fp32 and rounds once."""
 
     @staticmethod
+    @phase_timer.timed("sp_gather")
     def forward(ctx, group, tensor):
         ctx.group = group
         tensor = tensor.contiguous()
@@ -78,6 +83,7 @@ class _GatherSequence(torch.autograd.Function):
         return torch.cat(parts, dim=1)
 
     @staticmethod
+    @phase_timer.timed("sp_gather_grad")
     def backward(ctx, grad):
         # torch's own all_gather backward reduce-scatters in the gradient's dtype, and a bf16 ring rounds each partial sum.
         accumulate_dtype = torch.promote_types(grad.dtype, torch.float32)

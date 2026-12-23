@@ -27,6 +27,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.debug import phase_timer
 from arctic_platform.model.implementations.fp8 import compute_weight
 from arctic_platform.model.implementations.glm52.models.glm_moe_dsa.sparse_mla_attention import (
     fused_sparse_mla_backward_available,
@@ -56,6 +57,7 @@ _INDEXER_SCORE_CHUNK_BYTES = 512 * 1024 * 1024
 _SCORE_BUDGET_BYTES = 1 << 30
 
 
+@phase_timer.timed("sp_gather")
 @torch.no_grad()
 def _gather_sequence_no_grad(tensor: torch.Tensor, group) -> torch.Tensor:
     if group is None or dist.get_world_size(group) == 1:
@@ -215,6 +217,7 @@ def _unpadded_segment_indices(
     return out
 
 
+@phase_timer.timed("indexer")
 @torch.no_grad()
 def _select_sparse_indices(
     indexer: nn.Module,
@@ -645,6 +648,7 @@ def _pad_sparse_indices(indices: torch.Tensor, multiple: int = 128) -> torch.Ten
     return F.pad(indices, (0, padded_width - width), value=-1)
 
 
+@phase_timer.timed("attn")
 def _sparse_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -872,6 +876,7 @@ def _chunk_kda(self, query, key, value, decay, beta, cu_seqlens):
     return output.to(value.dtype)
 
 
+@phase_timer.timed("kda")
 def _linear_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -978,6 +983,7 @@ def _linear_attention_forward(
     return self.o_proj(output)
 
 
+@phase_timer.timed("kda")
 def _local_linear_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -1061,11 +1067,13 @@ def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module
                     device=input_tensor.device,
                 )
             )
+        row_boundaries = cu_seqlens  # before the padding tokens become one-token rows
         cu_seqlens = _normalize_cu_seqlens(
             cu_seqlens,
             sequence_length=global_sequence_length,
             device=input_tensor.device,
         )
+        phase_timer.describe_call(global_sequence_length, row_boundaries)
         for module in parallel_modules:
             setattr(module, _GLOBAL_POSITION_IDS, global_position_ids)
             setattr(module, _GLOBAL_CU_SEQLENS, cu_seqlens)

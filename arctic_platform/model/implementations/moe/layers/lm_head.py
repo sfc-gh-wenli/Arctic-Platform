@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from arctic_platform.debug import phase_timer
 from arctic_platform.model.implementations.gpu.action_masks import action_masks_to_lm_head
 from arctic_platform.model.implementations.gpu.action_masks import apply_lm_head_action_masks_
 from arctic_platform.model.implementations.gpu.action_masks import filter_lm_head_action_masks
@@ -370,6 +371,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         return logprobs, entropy, grouped.normalized_log_probs(chunk_size)
 
     @staticmethod
+    @phase_timer.timed("lm_head_grad")
     def backward(
         ctx,
         grad_logprobs: torch.Tensor,
@@ -695,13 +697,14 @@ def _patch_model_forward(model: nn.Module) -> None:
                 )
             group_token_ids = group_token_ids.reshape(int(hidden_states.shape[0]), int(hidden_states.shape[1]), -1)
             lm_head_kwargs["group_token_ids"] = group_token_ids[:, slice_indices]
-        output = self.lm_head(
-            hidden_states[:, slice_indices, :],
-            inherit_lm_head_target_validation(labels, labels[:, slice_indices]) if labels is not None else None,
-            temperature=slice_temperature_for_logits_to_keep(temperature, slice_indices),
-            dss_force_zero_loss=dss_force_zero_loss,
-            **lm_head_kwargs,
-        )
+        with phase_timer.phase("lm_head"):
+            output = self.lm_head(
+                hidden_states[:, slice_indices, :],
+                inherit_lm_head_target_validation(labels, labels[:, slice_indices]) if labels is not None else None,
+                temperature=slice_temperature_for_logits_to_keep(temperature, slice_indices),
+                dss_force_zero_loss=dss_force_zero_loss,
+                **lm_head_kwargs,
+            )
         if routers:
             output["moe_balance_stats"] = balance_stats
         return output

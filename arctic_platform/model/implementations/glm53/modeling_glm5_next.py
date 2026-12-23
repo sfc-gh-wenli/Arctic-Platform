@@ -27,6 +27,7 @@ from arctic_platform.common.glm5next_indexer_replay import MAX_CODE_PLANES
 from arctic_platform.common.glm5next_indexer_replay import pool_codes
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
+from arctic_platform.debug import phase_timer
 from arctic_platform.model.implementations.fp8 import BlockFp8Linear
 from arctic_platform.model.implementations.fp8 import fp8_weight_block_size
 from arctic_platform.model.implementations.moe.base import PreTrainedModelPrimeRL
@@ -114,6 +115,7 @@ _FP32_PARAMETERS = ("_hc.base", "_hc.scale", ".A_log", ".dt_bias")
 
 
 class Glm5NextTextDecoderLayerPrimeRL(Glm5NextTextDecoderLayer):
+    @phase_timer.timed("block")
     def forward(
         self,
         hidden_states: torch.Tensor,
