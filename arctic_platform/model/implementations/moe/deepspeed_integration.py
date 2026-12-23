@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 from typing import Callable
@@ -32,6 +36,30 @@ from .vlm import get_language_model
 
 
 _EXPORT_GATHER_BYTES = 64 * 1024 * 1024
+# "1" on the exporting rank: each gathered piece leaves the device in one copy to a reused host buffer (pinned for a
+# CUDA shard), and threads file it into the output while the next piece is gathered. Collectives and output unchanged.
+_STAGED_HOST_COPY_ENV = "ARCTIC_EXPORT_STAGED_HOST_COPY"
+_HOST_COPY_THREADS = 4
+
+
+@dataclass
+class _ExportSeconds:
+    """Where one HF export's wall time goes on this rank, in seconds of its own thread."""
+
+    collective: float = 0.0  # expert-parallel gathers, each waited to completion
+    to_host: float = 0.0  # copies of gathered pieces into the host tensor
+    host_wait: float = 0.0  # waiting for the threads that file staged pieces into the host tensor
+    reorder: float = 0.0  # gathered experts copied into logical order (a static expert placement)
+    consumer: float = 0.0  # suspended at a yield: the caller's own copy and write of each tensor
+    gathered_bytes: int = 0
+
+    @contextlib.contextmanager
+    def timed(self, stage: str):
+        begun = time.perf_counter()
+        try:
+            yield
+        finally:
+            setattr(self, stage, getattr(self, stage) + time.perf_counter() - begun)
 
 
 @dataclass(frozen=True)
@@ -199,7 +227,7 @@ def build_iter_full_hf_weights(model: nn.Module):
         dist.all_gather(counts, mine, group=ep_group)
         return [int(count) for count in counts]
 
-    def _gather_to_master(local: torch.Tensor, world: int, ep_group, is_master: bool):
+    def _gather_to_master(local: torch.Tensor, world: int, ep_group, is_master: bool, seconds: _ExportSeconds):
         """Gather checkpoint-only shards into host memory without an all-gather copy on every rank.
 
         Shards shorter than the longest (``_shard_rows``) are padded for the collectives and the padding is dropped
@@ -208,10 +236,11 @@ def build_iter_full_hf_weights(model: nn.Module):
         """
         # Gathered as bytes: NCCL has no type for some export dtypes (e8m0 block scales, packed fp4).
         if local.dtype != torch.uint8:
-            full = _gather_to_master(local.view(torch.uint8), world, ep_group, is_master)
+            full = _gather_to_master(local.view(torch.uint8), world, ep_group, is_master, seconds)
             return None if full is None else full.view(local.dtype)
         device = torch.device("cuda", torch.cuda.current_device()) if local.is_pinned() else local.device
-        counts = _shard_rows(local, world, ep_group, device)
+        with seconds.timed("collective"):
+            counts = _shard_rows(local, world, ep_group, device)
         rows, total = max(counts), sum(counts)
         offsets = [sum(counts[:rank]) for rank in range(world)]
         if local.shape[0] < rows:
@@ -237,14 +266,16 @@ def build_iter_full_hf_weights(model: nn.Module):
             else:
                 outputs = None
             chunk = local[start : start + count].to(device).contiguous()
-            dist.gather(chunk, outputs, dst=0, group=ep_group)
-            if not is_master:
+            with seconds.timed("collective"):
+                dist.gather(chunk, outputs, dst=0, group=ep_group)
+                # The master's copy below waits for the gather anyway; waiting here keeps the two times apart.
                 wait_for_export_collective(chunk)
             if full is not None and buffer is not None:
-                for rank in range(world):
-                    valid = min(count, counts[rank] - start)
-                    if valid > 0:
-                        full[offsets[rank] + start : offsets[rank] + start + valid].copy_(buffer[rank, :valid])
+                with seconds.timed("to_host"):
+                    for rank in range(world):
+                        valid = min(count, counts[rank] - start)
+                        if valid > 0:
+                            full[offsets[rank] + start : offsets[rank] + start + valid].copy_(buffer[rank, :valid])
         return full
 
     def selected_layers(include_skipped: bool):
@@ -281,6 +312,8 @@ def build_iter_full_hf_weights(model: nn.Module):
         # Ordinary exports keep requiring a process group; only a checkpoint export may run without one.
         is_master = (include_skipped and not dist.is_initialized()) or dist.get_rank() == 0
         by_layer, skipped = selected_layers(include_skipped)
+        seconds = _ExportSeconds()
+        started = time.perf_counter()
 
         def export_layer(index: int, tensors: list[tuple[str, torch.Tensor]]):
             layer_state: dict[str, torch.Tensor] = {}
@@ -293,16 +326,22 @@ def build_iter_full_hf_weights(model: nn.Module):
                     if skipped(tensor):
                         local = tensor.data.contiguous()
                         world = dist.get_world_size(group=ep_group)
-                        full = _gather_to_master(local, world, ep_group, is_master)
+                        full = _gather_to_master(local, world, ep_group, is_master, seconds)
                     else:
                         full = _gather_ep_weight_to_cpu(
-                            tensor, ep_group, is_master=is_master, max_gather_bytes=_EXPORT_GATHER_BYTES
+                            tensor,
+                            ep_group,
+                            is_master=is_master,
+                            max_gather_bytes=_EXPORT_GATHER_BYTES,
+                            seconds=seconds,
                         )
                     if is_master:
+                        seconds.gathered_bytes += full.numel() * full.element_size()
                         # A static expert placement holds the experts in slot order; export them in logical order.
                         dest = expert_export_rows(tensor, full.shape[0])
                         if dest is not None:
-                            full = torch.empty_like(full).index_copy_(0, dest.to(full.device), full)
+                            with seconds.timed("reorder"):
+                                full = torch.empty_like(full).index_copy_(0, dest.to(full.device), full)
                         layer_state[name] = full
                 elif is_master:
                     layer_state[name] = tensor.data
@@ -320,7 +359,21 @@ def build_iter_full_hf_weights(model: nn.Module):
             # Parameters the model holds elsewhere (moe/dense_shard.py's node shards) are whole only for this layer;
             # its tensors live in export_layer's frame, which ends before the next layer is materialized.
             with materialized_parameters(model, [tensor for _, tensor in by_layer[index]]):
-                yield from export_layer(index, by_layer[index])
+                for item in export_layer(index, by_layer[index]):
+                    with seconds.timed("consumer"):
+                        yield item
+                    del item  # not kept while the next layer is gathered: it can be a view of a whole expert stack
+        if is_master:
+            wall = time.perf_counter() - started
+            timed = seconds.collective + seconds.to_host + seconds.host_wait + seconds.reorder + seconds.consumer
+            get_logger().info(
+                "HF weight export: %d bytes gathered over the expert-parallel group, %.1f s in all: %.1f s in gather "
+                "collectives, %.1f s copying gathered pieces to host, %.1f s waiting for host copy threads, %.1f s "
+                "reordering experts, %.1f s in the caller between tensors (its copies and writes), %.1f s other "
+                "(dense gathers, layer conversion)",
+                seconds.gathered_bytes, wall, seconds.collective, seconds.to_host, seconds.host_wait, seconds.reorder,
+                seconds.consumer, wall - timed,
+            )
 
     setattr(iterator, "weight_names", weight_names)
     return iterator
@@ -489,17 +542,25 @@ def load_moe_model(
     return model
 
 
+@torch.inference_mode()  # the output is an inference tensor when the export is drained under inference mode
+def _file_rows(full_shards: torch.Tensor, piece: torch.Tensor, ranks: range, offset: int) -> None:
+    for rank in ranks:
+        full_shards[rank, offset : offset + piece.shape[1]].copy_(piece[rank])
+
+
 def _gather_ep_weight_to_cpu(
     tensor: torch.Tensor,
     ep_group,
     *,
     is_master: bool,
     max_gather_bytes: int = 64 * 1024 * 1024,
+    seconds: _ExportSeconds | None = None,
 ) -> torch.Tensor | None:
     import torch.distributed as dist
 
     from arctic_platform.model.weight_export import wait_for_export_collective
 
+    seconds = seconds if seconds is not None else _ExportSeconds()
     local = tensor.detach().contiguous()
     ep_size = dist.get_world_size(group=ep_group)
     if local.ndim == 0:
@@ -518,7 +579,8 @@ def _gather_ep_weight_to_cpu(
         return full
     if ep_size == 1:
         if full is not None:
-            full.view(torch.uint8).copy_(local.view(torch.uint8))
+            with seconds.timed("to_host"):
+                full.view(torch.uint8).copy_(local.view(torch.uint8))
         return full
 
     # Stage bounded, group-ordered chunks on CPU instead of retaining full GPU shards.
@@ -527,18 +589,40 @@ def _gather_ep_weight_to_cpu(
     gathered = torch.empty(ep_size * chunk_elements, dtype=torch.uint8, device=local.device)
     full_shards = full.view(torch.uint8).view(ep_size, flat.numel()) if full is not None else None
     use_direct_buffer = local.is_cuda and dist.get_backend(group=ep_group) == "nccl"
-    for offset in range(0, flat.numel(), chunk_elements):
-        count = min(chunk_elements, flat.numel() - offset)
-        outputs = gathered[: ep_size * count]
-        inputs = flat[offset : offset + count]
-        if use_direct_buffer:
-            # NCCL's list gather allocates another packed output; write into the bounded buffer directly.
-            dist.all_gather_into_tensor(outputs, inputs, group=ep_group)
-        else:
-            dist.all_gather(list(outputs.view(ep_size, count).unbind(0)), inputs, group=ep_group)
-        if full_shards is not None:
-            for rank, shard in enumerate(outputs.view(ep_size, count)):
-                full_shards[rank, offset : offset + count].copy_(shard)
-        else:
-            wait_for_export_collective(inputs)
+    staged = full_shards is not None and os.environ.get(_STAGED_HOST_COPY_ENV) == "1"
+    with contextlib.ExitStack() as resources:
+        if staged:
+            copiers = resources.enter_context(ThreadPoolExecutor(_HOST_COPY_THREADS, thread_name_prefix="export-copy"))
+            # Two buffers: one is filed into the output while the other takes the next piece.
+            stages = [torch.empty(gathered.numel(), dtype=torch.uint8, pin_memory=local.is_cuda) for _ in range(2)]
+            filing: list[list] = [[], []]
+            rank_sets = [range(first, ep_size, _HOST_COPY_THREADS) for first in range(min(_HOST_COPY_THREADS, ep_size))]
+        for index, offset in enumerate(range(0, flat.numel(), chunk_elements)):
+            count = min(chunk_elements, flat.numel() - offset)
+            outputs = gathered[: ep_size * count]
+            inputs = flat[offset : offset + count]
+            with seconds.timed("collective"):
+                if use_direct_buffer:
+                    # NCCL's list gather allocates another packed output; write into the bounded buffer directly.
+                    dist.all_gather_into_tensor(outputs, inputs, group=ep_group)
+                else:
+                    dist.all_gather(list(outputs.view(ep_size, count).unbind(0)), inputs, group=ep_group)
+                # The master's copy below waits for the gather anyway; waiting here keeps the two times apart.
+                wait_for_export_collective(inputs)
+            if staged:
+                slot = index % 2
+                with seconds.timed("host_wait"):
+                    for filed in filing[slot]:
+                        filed.result()
+                with seconds.timed("to_host"):
+                    piece = stages[slot][: ep_size * count].copy_(outputs).view(ep_size, count)
+                filing[slot] = [copiers.submit(_file_rows, full_shards, piece, ranks, offset) for ranks in rank_sets]
+            elif full_shards is not None:
+                with seconds.timed("to_host"):
+                    for rank, shard in enumerate(outputs.view(ep_size, count)):
+                        full_shards[rank, offset : offset + count].copy_(shard)
+        if staged:
+            with seconds.timed("host_wait"):
+                for filed in filing[0] + filing[1]:
+                    filed.result()
     return full

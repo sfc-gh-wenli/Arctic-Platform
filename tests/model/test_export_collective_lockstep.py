@@ -136,14 +136,16 @@ def test_hf_export_non_master_waits_after_every_row_slice(monkeypatch, events):
 
 
 @pytest.mark.parametrize("gather_bytes", (1 << 30, 16))
-def test_hf_export_master_does_not_wait_and_still_receives_every_shard(monkeypatch, events, gather_bytes):
+def test_hf_export_master_waits_like_its_peers_and_still_receives_every_shard(monkeypatch, events, gather_bytes):
     _set_rank(monkeypatch, 0)
     monkeypatch.setattr(deepspeed_integration, "_EXPORT_GATHER_BYTES", gather_bytes)
     model = _model((3, 2))
 
     exported = dict(deepspeed_integration.build_iter_full_hf_weights(model)())
 
-    assert all(kind == "all_gather" for kind, _ in events)
+    # The wait its copy to host used to imply, made explicit so the export can time the two apart.
+    pieces = 1 if gather_bytes > 24 else 3
+    assert events == [("all_gather", (24 // pieces,)), ("wait", (24 // pieces,))] * pieces
     expected = model.model.layers[0].mlp.experts.w0.detach()
     torch.testing.assert_close(exported["model.layers.0.mlp.experts.w0"], torch.cat([expected, expected]))
 
