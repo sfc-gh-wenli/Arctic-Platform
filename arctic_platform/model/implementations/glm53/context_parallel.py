@@ -20,6 +20,7 @@ from __future__ import annotations
 import functools
 import importlib.util
 import math
+import os
 import types
 
 import torch
@@ -54,6 +55,8 @@ _REFERENCE_SPARSE_MLA_TILE_BYTES = 1 << 30
 _INDEXER_SCORE_CHUNK_BYTES = 512 * 1024 * 1024
 # Query rows per fused-scorer chunk keep the FP32 [rows, pools] score block near 1 GiB.
 _SCORE_BUDGET_BYTES = 1 << 30
+# "1": the indexer selects for all one-token rows (each padding token is one) in one tensor operation, not row by row.
+BATCH_ONE_TOKEN_ROWS_ENV = "ARCTIC_GLM53_BATCH_ONE_TOKEN_ROWS"
 
 
 @torch.no_grad()
@@ -128,6 +131,35 @@ def _sampler_pooled_keys(
     probabilities = torch.exp(logits - logits.amax(dim=-2, keepdim=True))
     pooled = (keys[batch, tokens].to(torch.bfloat16).float() * probabilities).sum(-2) / probabilities.sum(-2)
     return _hadamard_fp8(pooled)
+
+
+def _select_one_token_rows(
+    topk_indices: torch.Tensor,
+    attention_mask: torch.Tensor,
+    global_cu_seqlens: torch.Tensor,
+    *,
+    global_length: int,
+    query_offset: int,
+    select_tail: bool,
+) -> list[tuple[int, int]]:
+    """Write this rank's one-token rows into ``topk_indices`` and return the ``(start, end)`` of all longer rows.
+
+    With ``index_kpool > 1`` a one-token row has no complete pool, so nothing is scored and a replayed selection has
+    nothing to choose. ``get_pooled_states`` returns no pool for it, so its tail, the token itself, starts at column 0.
+    A masked token, or any token without the tail, selects nothing: ``topk_indices`` already holds -1 there.
+    """
+    if select_tail:
+        device, local_length = topk_indices.device, topk_indices.shape[1]
+        # Token t is its own row exactly when t and t + 1 are both boundaries. No size here depends on device data.
+        boundary = torch.zeros(global_length + 1, dtype=torch.bool, device=device)
+        # Boundaries past this call's tokens (a recompute after another call's forward) name rows the loop skips.
+        boundary[global_cu_seqlens.long().clamp(max=global_length)] = True
+        local_boundary = boundary[query_offset : query_offset + local_length + 1]
+        one_token = local_boundary[:-1] & local_boundary[1:]
+        positions = torch.arange(query_offset, query_offset + local_length, dtype=torch.int32, device=device)
+        topk_indices[..., 0] = positions.masked_fill(~(one_token & attention_mask.bool()), -1)
+    bounds = global_cu_seqlens.tolist()  # the one device read
+    return [(start, end) for start, end in zip(bounds[:-1], bounds[1:], strict=True) if end - start > 1]
 
 
 def _replay_pools(own: torch.Tensor, own_valid: torch.Tensor, sampler: torch.Tensor) -> torch.Tensor:
@@ -256,7 +288,18 @@ def _select_sparse_indices(
         device=hidden_states.device,
     )
     query_offset = cp_rank * local_length
-    for start_tensor, end_tensor in zip(global_cu_seqlens[:-1], global_cu_seqlens[1:], strict=True):
+    if os.environ.get(BATCH_ONE_TOKEN_ROWS_ENV) == "1" and indexer.index_kpool > 1:
+        segments = _select_one_token_rows(
+            topk_indices,
+            attention_mask,
+            global_cu_seqlens,
+            global_length=packed_states.shape[1],
+            query_offset=query_offset,
+            select_tail=indexer.index_kpool_always_select_tail,
+        )
+    else:
+        segments = zip(global_cu_seqlens[:-1], global_cu_seqlens[1:], strict=True)
+    for start_tensor, end_tensor in segments:
         start = int(start_tensor)
         end = int(end_tensor)
         local_start = max(start, query_offset)
