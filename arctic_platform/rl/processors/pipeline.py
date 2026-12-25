@@ -57,6 +57,8 @@ from typing import Any
 
 import torch
 
+import arctic_platform.debug.grad_digest as grad_digest
+
 # Shared registries live in arctic_platform.common.registry (used by RL + SFT).
 from arctic_platform.common.registry import LOSS_FNS  # noqa: F401  # re-exported
 from arctic_platform.common.registry import POST_PROCESSORS
@@ -658,6 +660,7 @@ def run_pipeline(
 
             timers.stop_and_print_elapsed(tname)
             prof_bwd.report()
+            grad_digest.log_digest(engine)
 
         result = {
             "avg_loss": loss.detach().cpu().item(),
