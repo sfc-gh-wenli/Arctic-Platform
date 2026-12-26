@@ -20,6 +20,7 @@ from __future__ import annotations
 import functools
 import importlib.util
 import math
+import os
 import types
 
 import torch
@@ -138,6 +139,10 @@ def _replay_pools(own: torch.Tensor, own_valid: torch.Tensor, sampler: torch.Ten
     return torch.where((sampler >= 0).any(-1, keepdim=True), sampler, own)
 
 
+# "1": the fused path does not score queries whose own top-k a replayed sampler selection replaces anyway.
+SKIP_REPLAYED_SCORING_ENV = "ARCTIC_GLM53_SKIP_REPLAYED_SCORING"
+
+
 def _unpadded_segment_indices(
     indexer: nn.Module,
     query: torch.Tensor,
@@ -156,6 +161,10 @@ def _unpadded_segment_indices(
     incomplete pool, so each query chunk is scored by the fused indexer kernel and picks its top-k
     there. ``query`` is ``[queries, heads, dim]`` and ``weights`` ``[queries, heads]``; returns
     segment-relative token indices in the general path's column layout, ``-1`` where unused.
+
+    Under :data:`SKIP_REPLAYED_SCORING_ENV`, a query with a usable replayed pool, or no visible pool at all, expands its
+    replayed pools without scoring: ``_replay_pools`` would keep none of the trainer's own. The chunk's other queries
+    are scored alone, at the chunk's width and top-k size, or with the whole chunk when they are over half of it.
     """
     kpool = indexer.index_kpool
     pool_keys, pool_indices, _ = indexer.get_pooled_states(packed_states=segment_states)
@@ -169,35 +178,62 @@ def _unpadded_segment_indices(
     visible_pools = torch.div(query_positions + 1, kpool, rounding_mode="floor").clamp(max=pools).to(torch.int32)
     # relu(scale * s) == scale * relu(s): the softmax scale folds into the head weights (fp8 weights carry it).
     head_weights = (weights if fp8 else weights * indexer.softmax_scale).contiguous()
-    query_by_head = query.permute(1, 0, 2)
     first_keys = torch.zeros_like(visible_pools)
     pool_offsets = torch.arange(kpool, device=query.device)
     tail_offsets = torch.arange(kpool - 1, device=query.device)
 
     out = torch.full((query.shape[0], output_width), -1, dtype=torch.int32, device=query.device)
     rows = max(1, _SCORE_BUDGET_BYTES // (4 * max(pools, 1)))
-    for start in range(0, query.shape[0], rows):
-        stop = min(start + rows, query.shape[0])
-        visible = visible_pools[start:stop]
-        width = max(int(visible.max()), 1)
-        chunk_query, chunk_weights = query_by_head[:, start:stop], head_weights[start:stop]
+    skip_replayed = replay is not None and os.environ.get(SKIP_REPLAYED_SCORING_ENV) == "1"
+    if skip_replayed:
+        replay_columns = torch.arange(min(select_k, replay.shape[1]), device=query.device)
+
+    def own_topk(queries: slice | torch.Tensor, width: int) -> torch.Tensor:
+        chunk_query, chunk_weights = query[queries], head_weights[queries]
         if fp8:
-            query_fp8, query_scales = _hadamard_fp8(query[start:stop])
-            chunk_query, chunk_weights = query_fp8.permute(1, 0, 2), chunk_weights * query_scales.squeeze(-1)
+            chunk_query, query_scales = _hadamard_fp8(chunk_query)
+            chunk_weights = chunk_weights * query_scales.squeeze(-1)
         scores = fp8_indexer.weighted_relu_scores(
-            chunk_query,
+            chunk_query.permute(1, 0, 2),
             pool_keys,
             key_scales,
             chunk_weights,
-            first_keys[start:stop],
-            visible,
+            first_keys[queries],
+            visible_pools[queries],
             width,
         )
-        chosen = fp8_indexer.topk_indices(scores, min(select_k, width))
-        valid = chosen < visible[:, None]
-        if replay is not None:
-            sampler = replay[start:stop, : chosen.shape[-1]]
-            chosen = _replay_pools(chosen, valid, sampler.masked_fill(sampler >= visible[:, None], -1))
+        return fp8_indexer.topk_indices(scores, min(select_k, width))
+
+    for start in range(0, query.shape[0], rows):
+        stop = min(start + rows, query.shape[0])
+        visible = visible_pools[start:stop]
+        score_all = True
+        if skip_replayed:
+            # Usable as in the replay below, which reads the first min(select_k, width) columns.
+            widest = visible.max()
+            sampler = replay[start:stop, :select_k].masked_fill(replay_columns >= widest.clamp(min=1), -1)
+            sampler = sampler.masked_fill(sampler >= visible[:, None], -1)
+            uncovered = (sampler < 0).all(-1) & (visible > 0)
+            # The chunk's one host read: its width and how many queries need scores.
+            widest, missing = torch.stack((widest, uncovered.sum(dtype=widest.dtype))).tolist()
+            width = max(widest, 1)
+            score_all = missing > 0 and (2 * missing > stop - start or not fp8_indexer.topk_rows_are_independent())
+        else:
+            width = max(int(visible.max()), 1)
+        if score_all:
+            chosen = own_topk(slice(start, stop), width)
+            valid = chosen < visible[:, None]
+            if replay is not None:
+                sampler = replay[start:stop, : chosen.shape[-1]]
+                chosen = _replay_pools(chosen, valid, sampler.masked_fill(sampler >= visible[:, None], -1))
+                valid = chosen >= 0
+        else:
+            chosen = sampler[:, : min(select_k, width)]
+            if missing:
+                # Their positions, ascending. A sort needs no second host read, unlike nonzero.
+                queries = uncovered.int().argsort(descending=True, stable=True)[:missing]
+                own = own_topk(start + queries, width).to(chosen.dtype)
+                chosen = chosen.index_copy(0, queries, own.masked_fill(own >= visible[queries, None], -1))
             valid = chosen >= 0
         # The sampler's order (``sort_topk_ids`` before it expands pools): ascending pool ids, unused last.
         chosen = chosen.masked_fill(~valid, pools).sort(-1).values
