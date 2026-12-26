@@ -27,6 +27,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.debug import phase_timer
 from arctic_platform.model.implementations.fp8 import compute_weight
 from arctic_platform.model.implementations.glm52.models.glm_moe_dsa.sparse_mla_attention import (
     fused_sparse_mla_backward_available,
@@ -56,6 +57,7 @@ _INDEXER_SCORE_CHUNK_BYTES = 512 * 1024 * 1024
 _SCORE_BUDGET_BYTES = 1 << 30
 
 
+@phase_timer.timed("sp_gather")
 @torch.no_grad()
 def _gather_sequence_no_grad(tensor: torch.Tensor, group) -> torch.Tensor:
     if group is None or dist.get_world_size(group) == 1:
@@ -215,6 +217,7 @@ def _unpadded_segment_indices(
     return out
 
 
+@phase_timer.timed("indexer")
 @torch.no_grad()
 def _select_sparse_indices(
     indexer: nn.Module,
@@ -229,6 +232,7 @@ def _select_sparse_indices(
     fp8: bool = False,
 ) -> torch.Tensor:
     batch_size, local_length = hidden_states.shape[:2]
+    row_span, row_count = None, 0
     hidden_shape = (batch_size, local_length, -1, indexer.head_dim)
     query = indexer.wq_b(q_resid).view(hidden_shape)
     key = indexer.k_norm(indexer.wk(hidden_states)).view(hidden_shape).squeeze(2)
@@ -261,8 +265,15 @@ def _select_sparse_indices(
         end = int(end_tensor)
         local_start = max(start, query_offset)
         local_end = min(end, query_offset + local_length)
+        if row_span is not None and (local_start >= local_end or end - start > 1):
+            row_span.close(row_count)
+            row_span, row_count = None, 0
         if local_start >= local_end:
             continue
+        if phase_timer.DETAIL_ON and end - start == 1:
+            # Padding tokens are one-token rows, all on the last sequence-parallel ranks: consecutive ones are one span.
+            row_span = phase_timer.open_detail("indexer_row1") if row_count == 0 else row_span
+            row_count += 1
 
         segment_states = packed_states[:, start:end]
         valid_keys = segment_states[..., -1].bool()
@@ -356,6 +367,8 @@ def _select_sparse_indices(
             segment_topk = torch.where(segment_topk >= 0, segment_topk + start, segment_topk)
             segment_topk.masked_fill_(~attention_mask[:, query_slice, None], -1)
             topk_indices[:, query_slice] = segment_topk.to(torch.int32)
+    if row_span is not None:
+        row_span.close(row_count)
     return topk_indices
 
 
@@ -645,6 +658,7 @@ def _pad_sparse_indices(indices: torch.Tensor, multiple: int = 128) -> torch.Ten
     return F.pad(indices, (0, padded_width - width), value=-1)
 
 
+@phase_timer.timed("attn")
 def _sparse_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -860,6 +874,7 @@ def _chunk_kda(self, query, key, value, decay, beta, cu_seqlens):
     if fp32:
         # Share each fp32 cast so autograd sums both normalization terms before rounding the gradient.
         query, key = (x / torch.sqrt(x.square().sum(-1, keepdim=True) + 1e-6) for x in (query.float(), key.float()))
+    span = phase_timer.open_detail("kda_kernel") if phase_timer.DETAIL_ON else None
     output, _ = chunk_kda(
         query,
         key,
@@ -869,9 +884,15 @@ def _chunk_kda(self, query, key, value, decay, beta, cu_seqlens):
         use_qk_l2norm_in_kernel=not fp32,
         cu_seqlens=cu_seqlens,
     )
+    if span is not None:
+        span.close()
+        if (parts := phase_timer.backward_parts()) is not None:
+            parts.cross(output, "kda_kernel_grad")
+            parts.cross(query, None)
     return output.to(value.dtype)
 
 
+@phase_timer.timed("kda")
 def _linear_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -978,6 +999,7 @@ def _linear_attention_forward(
     return self.o_proj(output)
 
 
+@phase_timer.timed("kda")
 def _local_linear_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -1061,11 +1083,13 @@ def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module
                     device=input_tensor.device,
                 )
             )
+        row_boundaries = cu_seqlens  # before the padding tokens become one-token rows
         cu_seqlens = _normalize_cu_seqlens(
             cu_seqlens,
             sequence_length=global_sequence_length,
             device=input_tensor.device,
         )
+        phase_timer.describe_call(global_sequence_length, row_boundaries)
         for module in parallel_modules:
             setattr(module, _GLOBAL_POSITION_IDS, global_position_ids)
             setattr(module, _GLOBAL_CU_SEQLENS, cu_seqlens)

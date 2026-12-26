@@ -45,6 +45,7 @@ from typing import Tuple
 
 import torch
 
+from arctic_platform.debug import phase_timer
 from arctic_platform.model.config import ActivationOffloadConfig
 from arctic_platform.model.config import PinMemoryMaxSize
 from arctic_platform.model.implementations.gpu.pinned_staging_cache import PoolKey
@@ -393,14 +394,21 @@ class ActivationOffloadManager:
         self._append_order(slot_id)
         offload_index = len(self._order) - 1 - self.keep_last_n
         if offload_index >= 0:
+            span = phase_timer.open_detail("offload") if phase_timer.DETAIL_ON else None
             self._start_offload(self._slots[self._order[offload_index]])
+            if span is not None:
+                span.close()
         return (True, slot_id)
 
     def unpack(self, payload):
         offloaded, value = payload
         if not offloaded:
             return value
-        return self._pull(value)
+        span = phase_timer.open_detail("reload") if phase_timer.DETAIL_ON else None
+        tensor = self._pull(value)
+        if span is not None:
+            span.close()
+        return tensor
 
     def _start_offload(self, slot: _Slot) -> None:
         if slot.offloaded or slot.gpu is None:

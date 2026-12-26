@@ -16,6 +16,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from arctic_platform.debug import phase_timer
+
 from ..config import DISPATCH_EP_BACKENDS
 from ..config import EPCommBackend
 from ..distributed.combine_replay import CombineReplay
@@ -856,13 +858,21 @@ class GroupedExperts(nn.Module):
         top_k]`` local expert ids, ``-1`` elsewhere, and their scores), run through SonicMoE. Called through the PEFT
         wrappers, so LoRA-trained experts see their merged weights here.
         """
+        span = phase_timer.open_detail("experts") if phase_timer.DETAIL_ON else None
         if expert_indices is not None:
-            return sonic_routed_experts(self, x, expert_indices, scores)
-        if not uses_dispatch_ep(self.ep_comm_backend):
+            out = sonic_routed_experts(self, x, expert_indices, scores)
+        elif not uses_dispatch_ep(self.ep_comm_backend):
             raise NotImplementedError(
                 f"EP comm backend must be one of {DISPATCH_EP_BACKENDS}, got {self.ep_comm_backend!r}."
             )
-        return self._forward_deepep(x, num_tokens_per_expert, scores)
+        else:
+            out = self._forward_deepep(x, num_tokens_per_expert, scores)
+        if span is not None:
+            span.close()
+            if (parts := phase_timer.backward_parts()) is not None:
+                parts.cross(out, "experts_grad")
+                parts.cross(x, None)
+        return out
 
     def init_weights(self, init_std: float):
         if self.fp8_block_size is not None or self.packed4 is not None:
@@ -1446,6 +1456,7 @@ class MoE(nn.Module):
         plan = manager.plans[self._replica_index]
         return plan if plan is not None and plan.active else None
 
+    @phase_timer.timed("moe")
     def forward(
         self,
         x: torch.Tensor,
