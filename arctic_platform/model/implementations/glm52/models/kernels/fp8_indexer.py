@@ -188,6 +188,15 @@ def topk_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
     return _flashinfer_top_k(scores, k, sorted=False, deterministic=True, tie_break=TopKTieBreak.SMALL)[1]
 
 
+def topk_rows_are_independent() -> bool:
+    """Whether ``topk_indices`` picks a CUDA row's keys whatever other rows are in the call.
+
+    FlashInfer does: ties go to the smaller column. ``torch.topk`` leaves ties open and chooses its algorithm by the
+    number of rows, so a tie may resolve differently in another batch.
+    """
+    return _flashinfer_top_k is not None
+
+
 @functools.cache
 def _deep_gemm_mqa_logits(capability_major: int):
     """DeepGEMM's FP8 MQA-logits kernel, bundled with vLLM, on SM90; else ``None``.
