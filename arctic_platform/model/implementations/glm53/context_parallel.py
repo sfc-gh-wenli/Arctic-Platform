@@ -37,6 +37,7 @@ from arctic_platform.model.implementations.glm52.models.glm_moe_dsa.sparse_mla_a
 from arctic_platform.model.implementations.glm52.models.kernels import fp8_indexer
 from arctic_platform.model.implementations.glm52.models.kernels.sparse_mla_flashmla import flash_mla_available
 from arctic_platform.model.implementations.glm53 import SPARSE_MLA_BACKENDS
+from arctic_platform.model.implementations.gpu.core_replay import CoreReplay
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
@@ -47,8 +48,11 @@ from arctic_platform.model.implementations.gpu.sp.gated_delta_net import _shard_
 from arctic_platform.model.implementations.moe.logging_utils import get_logger
 from arctic_platform.model.implementations.moe.vlm import get_language_model
 
+from . import kda_state_chain
+
 _GLOBAL_POSITION_IDS = "_ap_glm53_global_position_ids"
 _GLOBAL_CU_SEQLENS = "_ap_glm53_global_cu_seqlens"
+_KDA_CHAIN_SLICE = "_ap_glm53_kda_chain_slice"
 # Bound one fp32 gathered-key tile while recomputing reference sparse-MLA backward.
 _REFERENCE_SPARSE_MLA_TILE_BYTES = 1 << 30
 _INDEXER_SCORE_CHUNK_BYTES = 512 * 1024 * 1024
@@ -891,6 +895,11 @@ def _linear_attention_forward(
 
     batch_size, local_length = hidden_states.shape[:2]
     shape = (batch_size, local_length, self.num_heads, self.head_dim)
+    chain_slice = getattr(self, _KDA_CHAIN_SLICE, None)
+    if chain_slice is not None:
+        output = kda_state_chain.chained_kda(self, hidden_states, chain_slice)
+        gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(shape)
+        return self.o_proj(self.o_norm(output, gate).reshape(batch_size, local_length, -1))
     query = self.q_proj(hidden_states).view(shape)
     key = self.k_proj(hidden_states).view(shape)
     value = self.v_proj(hidden_states).view(shape)
@@ -1069,6 +1078,10 @@ def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module
         for module in parallel_modules:
             setattr(module, _GLOBAL_POSITION_IDS, global_position_ids)
             setattr(module, _GLOBAL_CU_SEQLENS, cu_seqlens)
+        if self._kda_state_chain:
+            chain_slice = kda_state_chain.plan_slice(cu_seqlens, int(input_tensor.shape[1]), self._cp_group)
+            for module in parallel_modules:
+                setattr(module, _KDA_CHAIN_SLICE, chain_slice)
         return original_forward(*args, **kwargs)
 
     backbone.forward = types.MethodType(forward, backbone)
@@ -1096,6 +1109,7 @@ def apply_context_parallelism(
     backbone._cp_group = cp_group
     backbone._cp_rank = cp_rank
     backbone._cp_world_size = cp_world_size
+    backbone._kda_state_chain = kda_state_chain.state_chain_enabled() and cp_world_size > 1
     sparse_layers = 0
     linear_layers = 0
     parallel_modules: list[nn.Module] = []
@@ -1116,6 +1130,8 @@ def apply_context_parallelism(
         elif layer.block_type == "linear_attention":
             attention._fp32_parity = getattr(model.config, "fp32_parity", True)
             attention._fp32_kda = getattr(model.config, "fp32_kda", False)
+            if backbone._kda_state_chain:
+                attention._kda_state_replay = CoreReplay()
             if attention.num_heads % cp_world_size:
                 raise ValueError(
                     f"GLM-5.3 KDA heads ({attention.num_heads}) must be divisible by CP size ({cp_world_size})"
@@ -1131,10 +1147,12 @@ def apply_context_parallelism(
         raise TypeError("GLM-5.3 model exposes no sparse-attention layers")
     _wrap_backbone_forward(backbone, parallel_modules)
     get_logger().info(
-        "Applied GLM-5.3 sparse MLA and context parallelism (cp_size=%d, sparse_layers=%d, KDA_layers=%d)",
+        "Applied GLM-5.3 sparse MLA and context parallelism (cp_size=%d, sparse_layers=%d, KDA_layers=%d, "
+        "KDA_state_chain=%s)",
         cp_world_size,
         sparse_layers,
         linear_layers,
+        backbone._kda_state_chain,
     )
 
 
