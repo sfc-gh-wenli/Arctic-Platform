@@ -208,6 +208,13 @@ class _PinnedStagingCache:
         self._evict_if_needed()
 
     def finalize_step(self) -> None:
+        """Close a step: learn its sizes, then drop buffers the retained sizes do not need.
+
+        Nothing released since the last call means no step to close. Without this guard, a second call (the start of
+        the next forward) reads the empty step as "no size is needed" and evicts buffers that forward reuses.
+        """
+        if not self._step_records:
+            return
         self._record_step_capacity_multisets()
         step_bytes = self._step_footprint_bytes()
         shrank = self._maybe_shrink_auto_cap(self._step_needed_footprint_bytes())
