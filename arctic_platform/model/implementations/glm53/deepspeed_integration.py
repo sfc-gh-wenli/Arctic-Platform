@@ -26,6 +26,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from arctic_platform.model.implementations.glm53 import GLM53_ATTN_BACKEND
 from arctic_platform.model.implementations.moe.deepspeed_integration import MoEDeepSpeedAdapter
 from arctic_platform.model.implementations.moe.layers.moe import BCFeedForward
+from arctic_platform.model.implementations.moe.logging_utils import get_logger
 from arctic_platform.model.implementations.moe.parallel_dims import ParallelDims
 from arctic_platform.model.implementations.qwen35 import deepspeed_integration as qwen_ds
 from arctic_platform.model.implementations.qwen35.config import ModelConfig
@@ -39,6 +40,9 @@ from .auxiliary_weights import validate_preserved_auxiliary_weights
 from .context_parallel import SPARSE_MLA_BACKENDS
 from .context_parallel import apply_context_parallelism
 from .context_parallel import pin_fla_autotuning
+from .kda_kernel_configs import PIN_KERNELS_ENV
+from .kda_kernel_configs import pin_kda_kernels
+from .kda_kernel_configs import pin_kernels_enabled
 
 
 def _build_model_config(
@@ -163,6 +167,8 @@ def load_glm5_next_model(
     if torch.are_deterministic_algorithms_enabled():
         # debug.full_determinism: KDA's kernels take a fixed config, not the fastest of a timed benchmark.
         pin_fla_autotuning()
+    elif pin_kernels_enabled():
+        get_logger().info("Fixed the Triton configs of %d KDA kernels (%s=1)", pin_kda_kernels(), PIN_KERNELS_ENV)
     model = qwen_ds._load_moe_model(
         _adapter(),
         load_glm5_next_model_for_deepspeed,
