@@ -67,6 +67,7 @@ from arctic_platform.common.utils.batch import BATCH_DIM_CONTEXT_KEYS
 from arctic_platform.common.utils.batch import META_FWD_SCALAR_KEYS
 from arctic_platform.common.utils.batch import _reject_meta_fwd_scalars_on_batch
 from arctic_platform.common.utils.tiled_logits import logprobs_entropy_from_flat_logits
+from arctic_platform.debug import phase_timer
 from arctic_platform.debug.training import maybe_begin_router_replay_call
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_complete_router_replay_call
@@ -383,6 +384,7 @@ def dump_dict_payload(payload: dict, tag: str):
 c = 0
 
 
+@phase_timer.aborts_call
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_pipeline(
     engine,
@@ -568,7 +570,8 @@ def run_pipeline(
     pr0(f"effective {batch['input_ids'].shape=}")
     prof_fwd = ProfilerContext(type=PROFILER_TYPE, name="FWD")
     tname = timers.start(f"pipe fwd {rank}")
-    with prof_fwd():
+    phase_timer.begin_call(engine)
+    with prof_fwd(), phase_timer.phase("fwd"):
         # Zorro reads calculate_entropy from engine kwargs. Loss tensors stay
         # on batch and meta for posts and losses.
         fwd_kwargs = _engine_forward_kwargs(batch, meta)
@@ -606,7 +609,7 @@ def run_pipeline(
     # Later posts in this call may read earlier posts' outputs. Copy so the
     # worker's shared GAS ``meta`` is not mutated.
     post_meta = {**meta}
-    with prof_post_fwd():
+    with prof_post_fwd(), phase_timer.phase("loss"):
         for name in post_names:
             # tname_post = timers.start(f"pipe post-fwd [{name}]")
             fn = _resolve_fn(POST_PROCESSORS, name)
@@ -629,7 +632,7 @@ def run_pipeline(
         tname = timers.start(f"pipe loss {rank}")
 
         prof_loss = ProfilerContext(type=PROFILER_TYPE, name="LOSS")
-        with prof_loss():
+        with prof_loss(), phase_timer.phase("loss"):
             loss, metrics = loss_object.loss(model_outputs, batch, post_meta, config, device)
         timers.stop_and_print_elapsed(tname)
         prof_loss.report()
@@ -641,7 +644,7 @@ def run_pipeline(
 
             prof_bwd = ProfilerContext(type=PROFILER_TYPE, name="BWD")
             tname = timers.start(f"pipe bwd {rank}")
-            with prof_bwd():
+            with prof_bwd(), phase_timer.phase("bwd"):
 
                 # GRAD-FIX: Arctic's user-side loss is already normalized as
                 # (sum_pg_micro / T_global * dp_size) — i.e., when SUMMED across
@@ -695,6 +698,8 @@ def run_pipeline(
         dump_dict_payload(pipeline_outputs["batch"], "post-fwd[after detensorize]")
 
     timers.stop_and_print_elapsed(tname_e2e)
+    if backward != "loss_only":
+        phase_timer.end_call()
 
     return pipeline_outputs
 
@@ -740,6 +745,8 @@ def _run_pipeline_with_packing(
     captured_metrics: list[dict] = []
     collected_batch: dict[str, list[torch.Tensor]] = {}
 
+    # The caller backpropagates the sum of the micro-batches' losses once: one timed call.
+    phase_timer.merge_calls(backward == "loss_only")
     for i, mb in enumerate(mb_list.mbs):
         packed = pack_sequences(mb)
         pack_meta = packed.pop("_pack_meta")
@@ -803,6 +810,7 @@ def _run_pipeline_with_packing(
                 unpacked = unpack_sequences(v_1d, pack_meta)
                 collected_batch.setdefault(k, []).append(unpacked)
 
+    phase_timer.merge_calls(False)
     # Restore original sequence order if microbatches were reordered
     idx = None
     if mb_list.backward_indices is not None:

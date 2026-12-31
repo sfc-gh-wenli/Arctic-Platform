@@ -31,6 +31,7 @@ import torch
 import torch.distributed as dist
 from deepspeed.accelerator import get_accelerator
 
+from arctic_platform.common import gc_policy
 from arctic_platform.common.deepspeed_engine import TrainingEngineSpec
 from arctic_platform.common.deepspeed_engine import apply_default_grad_accum_dtype
 from arctic_platform.common.deepspeed_engine import build_deepspeed_config
@@ -237,7 +238,7 @@ class DeepSpeedWorker:
             "ds_worker[after_initialize]:"
             f" {self.job_type=} {self.engine.global_steps=} {zorro_train_enable=} {model_name=}"
         )
-
+        gc_policy.after_startup()
         return True
 
     def ds_training_config(self, job_config: dict, ds_config: dict, ds_worker_config: dict) -> dict:
@@ -623,12 +624,14 @@ class DeepSpeedWorker:
         tname = timers.start("forward_backward")
         results = self._forward_maybe_backward(batch, backward=True)
         timers.stop_and_print_elapsed(tname)
+        gc_policy.after_request()
         return results
 
     def forward_no_grad(self, batch: dict) -> dict:
         tname = timers.start("forward_no_grad")
         results = self._forward_maybe_backward(batch, backward=False)
         timers.stop_and_print_elapsed(tname)
+        gc_policy.after_request()
         return results
 
     def _is_bf16_zero_norm_assert(self, exc: BaseException) -> bool:
@@ -774,8 +777,9 @@ class DeepSpeedWorker:
             logits = self.engine(**kwargs).logits
         log_probs = torch.log_softmax(logits, dim=-1)
         shifted_ids = kwargs["input_ids"][:, 1:]
-        token_log_probs = log_probs[:, :-1].gather(-1, shifted_ids.unsqueeze(-1)).squeeze(-1)
-        return token_log_probs.cpu()
+        token_log_probs = log_probs[:, :-1].gather(-1, shifted_ids.unsqueeze(-1)).squeeze(-1).cpu()
+        gc_policy.after_request()
+        return token_log_probs
 
     def max_param_bytes(self) -> int:
         max_bytes = 0

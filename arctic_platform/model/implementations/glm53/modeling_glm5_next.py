@@ -27,6 +27,7 @@ from arctic_platform.common.glm5next_indexer_replay import MAX_CODE_PLANES
 from arctic_platform.common.glm5next_indexer_replay import pool_codes
 from arctic_platform.common.glm5next_indexer_replay import pool_rows
 from arctic_platform.common.glm5next_indexer_replay import sparse_layers
+from arctic_platform.debug import phase_timer
 from arctic_platform.model.implementations.fp8 import BlockFp8Linear
 from arctic_platform.model.implementations.fp8 import fp8_weight_block_size
 from arctic_platform.model.implementations.moe.base import PreTrainedModelPrimeRL
@@ -114,6 +115,7 @@ _FP32_PARAMETERS = ("_hc.base", "_hc.scale", ".A_log", ".dt_bias")
 
 
 class Glm5NextTextDecoderLayerPrimeRL(Glm5NextTextDecoderLayer):
+    @phase_timer.timed("block")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -128,10 +130,16 @@ class Glm5NextTextDecoderLayerPrimeRL(Glm5NextTextDecoderLayer):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # The fused kernels make one pass over the streams where the reference makes several FP32 ones.
         fused_hc = fused_hyper_connection_applies(self.attn_hc, hidden_states)
+        # hc_grad: the backward of the hyper-connections and norms around the two sublayers.
+        parts = phase_timer.backward_parts() if phase_timer.DETAIL_ON else None
+        if parts is not None:
+            parts.cross(hidden_states, None)
         residual = hidden_states
         post, comb, hidden_states = hyper_connection(self.attn_hc, residual) if fused_hc else self.attn_hc(residual)
         # Self attn
         hidden_states = self.input_layernorm(hidden_states)
+        if parts is not None:
+            parts.cross(hidden_states, "hc_grad")
         topk_indices = None
         if self.block_type == "linear_attention":
             hidden_states = self.self_attn(
@@ -160,18 +168,28 @@ class Glm5NextTextDecoderLayerPrimeRL(Glm5NextTextDecoderLayer):
                 prev_topk_indices=prev_topk_indices,
                 **kwargs,
             )
+        if parts is not None:
+            parts.cross(hidden_states, "kda_grad" if self.block_type == "linear_attention" else "attn_grad")
         hidden_states = _remix(fused_hc, self._fp32_parity, post, comb, hidden_states, residual)
+        if parts is not None:
+            parts.cross(hidden_states, "hc_grad")
 
         residual = hidden_states
         post, comb, hidden_states = hyper_connection(self.ffn_hc, residual) if fused_hc else self.ffn_hc(residual)
         # Feed forward
         hidden_states = self.post_attention_layernorm(hidden_states)
+        if parts is not None:
+            parts.cross(hidden_states, "hc_grad")
         if isinstance(self.mlp, MoE):
             routes = routed_experts[:, :, self._replay_layer_idx, :] if routed_experts is not None else None
             hidden_states = self.mlp(hidden_states, routed_experts=routes)
         else:
             hidden_states = self.mlp(hidden_states)
+        if parts is not None:
+            parts.cross(hidden_states, "mlp_grad")
         hidden_states = _remix(fused_hc, self._fp32_parity, post, comb, hidden_states, residual)
+        if parts is not None:
+            parts.cross(hidden_states, "hc_grad")
 
         return hidden_states, topk_indices
 

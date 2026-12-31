@@ -33,6 +33,7 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 
+from arctic_platform.common import gc_policy
 from arctic_platform.common.optimizer import OptimizerSettings
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_configure_router_replay_trace
@@ -276,6 +277,10 @@ def initialize_training_engine(
     ``mpu`` is forwarded only when it is set, so ZeRO reduces sequence-parallel
     gradients over the sequence-data-parallel group.
     """
+    # Not `built`: DeepSpeed also returns a placeholder optimizer for a job without one, which is never stepped.
+    steps = optimizer is not None or ds_config.get("optimizer") is not None
+    if steps:
+        gc_policy.release()  # before the new engine takes memory
     ds_config = maybe_configure_broadcast_training(ds_config)
     ds_config = maybe_configure_router_replay_trace(ds_config, model, rank)
     built = None
@@ -308,6 +313,8 @@ def initialize_training_engine(
         if ds_config.get("optimizer") is not None:
             init_kwargs["model_parameters"] = model.parameters()
         engine, built, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
+    if steps:
+        gc_policy.install(engine)
     return engine, built, choice
 
 

@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import torch
 
 from arctic_platform.common.utils.batch import metric_is_summed
+from arctic_platform.debug import phase_timer
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_complete_router_replay_call
 
@@ -172,6 +173,7 @@ def resolve_packed_loss_reduction(
     return reduction
 
 
+@phase_timer.aborts_call
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def apply_packed_loss_reduction(
     engine,
@@ -186,8 +188,10 @@ def apply_packed_loss_reduction(
     """
     scaled = loss_tensor * scale
     if backward is True:
-        engine.backward(scaled, scale_wrt_gas=False)
+        with phase_timer.phase("bwd"):
+            engine.backward(scaled, scale_wrt_gas=False)
         maybe_complete_router_replay_call(engine)
+        phase_timer.end_call()
         return None
     return scaled
 
