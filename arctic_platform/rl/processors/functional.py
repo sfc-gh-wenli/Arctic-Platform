@@ -35,6 +35,18 @@ from deepspeed.utils import groups
 _GLOBAL_LOSS_SCALE_KEYS = ("dp_size", "batch_num_tokens", "global_batch_size")
 
 
+# The ranks that compute the loss; None is the default process group, every rank.
+_loss_group = None
+
+
+def set_loss_group(group) -> None:
+    """Name the ranks that compute the loss when others do not: with the layers split into stages only the last stage
+    does, and a reduction over every rank would wait for the others until the process-group timeout. The reductions
+    of the loss that are not over a sequence-parallel group run on it. None restores the default group."""
+    global _loss_group
+    _loss_group = group
+
+
 def _get_sequence_parallel_group():
     if dist.is_initialized() and groups._get_sequence_parallel_world_size() > 1:
         return groups._get_sequence_parallel_group()
@@ -227,8 +239,8 @@ def resolve_global_loss_scale(
 
 def _explicit_zero_step_count(name: str, loss_mask: torch.Tensor) -> int:
     has_policy_tokens = loss_mask.any().to(dtype=torch.int8)
-    if dist.is_initialized() and dist.get_world_size() > 1:
-        dist.all_reduce(has_policy_tokens, op=dist.ReduceOp.MAX)
+    if dist.is_initialized() and dist.get_world_size(_loss_group) > 1:
+        dist.all_reduce(has_policy_tokens, op=dist.ReduceOp.MAX, group=_loss_group)
     if has_policy_tokens.item():
         raise ValueError(
             f"{name}=0 declares a step with no policy tokens, but this call has policy tokens on at least one rank."
@@ -397,7 +409,7 @@ def agg_loss(
             global_num_prompts = global_batch_size
         elif dist.is_initialized() and dp_size > 1:
             t = torch.tensor(local_P, device=loss_mat.device, dtype=torch.long)
-            dist.all_reduce(t, op=dist.ReduceOp.SUM)
+            dist.all_reduce(t, op=dist.ReduceOp.SUM, group=_loss_group)
             global_num_prompts = int(t.item())
             if sp_group is not None:
                 global_num_prompts //= dist.get_world_size(sp_group)
@@ -1158,7 +1170,7 @@ def _rebalance_ratio_mask_mass(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Scale each sign's advantages so that, over all ranks, the kept mass returns to the pre-mask mass.
 
-    This is a collective over the default process group: it all-reduces the masses of the call, so every rank of that
+    This is a collective over the group of :func:`set_loss_group`, by default every rank: it all-reduces the masses of the call, so every rank of that
     group must reach it exactly once per request, or the ranks that did wait for them until the process-group timeout.
     ``ratio_mask_rebalance`` therefore needs exactly one model call per worker, which
     ``_grpo_model_call_count_callback`` (grpo.py) checks before any forward. DSS runs the check once, when it
@@ -1185,8 +1197,8 @@ def _rebalance_ratio_mask_mass(
     pre = torch.stack([mass[f"ratio_mask_{sign}_pre_mass_sum"] for sign in ("pos", "neg")])
     kept = torch.stack([mass[f"ratio_mask_{sign}_kept_mass_sum"] for sign in ("pos", "neg")])
     total = torch.stack([pre - kept, kept])
-    if dist.is_initialized() and dist.get_world_size() > 1:
-        dist.all_reduce(total, op=dist.ReduceOp.SUM)
+    if dist.is_initialized() and dist.get_world_size(_loss_group) > 1:
+        dist.all_reduce(total, op=dist.ReduceOp.SUM, group=_loss_group)
     dropped_total, kept_total = total
     scales = torch.where(
         kept_total > 0, (kept_total + dropped_total) / torch.where(kept_total > 0, kept_total, 1.0), 1.0

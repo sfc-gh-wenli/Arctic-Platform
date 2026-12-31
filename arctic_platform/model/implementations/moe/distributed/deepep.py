@@ -7,6 +7,8 @@ from deep_ep.utils import EventHandle
 from deep_ep.utils import EventOverlap
 from torch.distributed import ProcessGroup
 
+from arctic_platform.debug import phase_timer
+
 from ..routing_weights import apply_routing_weights
 from .combine_replay import CombineReplay
 from .token_permute import permute_tokens
@@ -93,6 +95,7 @@ def _dispatch_setup_context(ctx, inputs, output) -> None:
     ctx.saved_handle = _handle_cache.get(handle_id.item())
 
 
+@phase_timer.timed("moe_dispatch_grad")
 def _dispatch_backward(
     ctx,
     grad_recv_x,
@@ -144,6 +147,7 @@ class _DeepEPCombine(torch.autograd.Function):
         return combined
 
     @staticmethod
+    @phase_timer.timed("moe_combine_grad")
     def backward(ctx, grad_combined: torch.Tensor) -> tuple[torch.Tensor, None]:
         assert _buffer is not None
         handle = ctx.handle
@@ -182,6 +186,7 @@ class _DeepEPReplayedCombine(torch.autograd.Function):
         raise RuntimeError("a replayed DeepEP combine is only part of a recompute and has no backward")
 
 
+@phase_timer.timed("moe_combine", "combine_consume")
 @torch.compiler.disable()
 def sync_combine() -> None:
     global _pending_combine_event
@@ -257,6 +262,7 @@ class _PendingDispatchState:
     score_before_experts: bool
 
 
+@phase_timer.timed("moe_dispatch", "dispatch_submit")
 def dispatch_tokens_async(
     hidden_states: torch.Tensor,
     selected_experts_indices: torch.Tensor,
@@ -311,6 +317,7 @@ def dispatch_tokens_async(
     )
 
 
+@phase_timer.timed("moe_dispatch", "dispatch_consume")
 def finalize_dispatch_tokens(
     pending_state: _PendingDispatchState,
 ) -> tuple[torch.Tensor, torch.Tensor, _DispatchState]:
@@ -341,6 +348,7 @@ def finalize_dispatch_tokens(
     return hidden_states, num_tokens_per_expert, state
 
 
+@phase_timer.timed("moe_dispatch", "dispatch_consume")
 def finalize_dispatch_rows(
     pending_state: _PendingDispatchState,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -359,6 +367,7 @@ def _combine(hidden_states: torch.Tensor, handle_id: torch.Tensor, replay: Combi
     )
 
 
+@phase_timer.timed("moe_combine", "combine_submit")
 def combine_rows(
     hidden_states: torch.Tensor, pending_state: _PendingDispatchState, replay: CombineReplay | None = None
 ) -> torch.Tensor:
@@ -366,6 +375,7 @@ def combine_rows(
     return _combine(hidden_states, pending_state.handle_id, replay)
 
 
+@phase_timer.timed("moe_combine", "combine_submit")
 def combine_tokens(
     hidden_states: torch.Tensor, state: _DispatchState, replay: CombineReplay | None = None
 ) -> torch.Tensor:

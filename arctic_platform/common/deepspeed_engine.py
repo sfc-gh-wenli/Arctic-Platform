@@ -39,6 +39,7 @@ from arctic_platform.debug.training import maybe_configure_router_replay_trace
 from arctic_platform.debug.weight_sync import maybe_configure_broadcast_training
 from arctic_platform.model.implementations.fp8 import keeps_fp32
 from arctic_platform.model.implementations.fp8 import preserve_fp8_params_through_ds_cast
+from arctic_platform.model.parallel import stages
 
 logger = logging.getLogger(__name__)
 
@@ -142,13 +143,15 @@ def build_deepspeed_config(spec: TrainingEngineSpec) -> dict[str, Any]:
     DeepSpeed's native defaults; explicit accumulation dtypes are preserved.
     """
     dtype = (spec.dtype or "bfloat16").lower()
+    # The ranks that hold one copy of the model: a stage pipeline spreads its layers over several SP groups.
+    ranks_per_copy = spec.sequence_parallel * stages.requested_stages()
     is_bf16 = dtype in ("bfloat16", "bf16")
     is_fp16 = dtype in ("float16", "fp16")
     # bf16 master weights match FusedAdam's training dynamics. fp32 masters
     # are the opt-in that disables them.
     bf16_masters = is_bf16 and not spec.fp32_masters
     train_batch_size = spec.train_batch_size or (
-        _data_parallel_size(spec.world_size, spec.sequence_parallel)
+        _data_parallel_size(spec.world_size, ranks_per_copy)
         * spec.train_micro_batch_size_per_gpu
         * spec.gradient_accumulation_steps
     )
@@ -171,10 +174,10 @@ def build_deepspeed_config(spec: TrainingEngineSpec) -> dict[str, Any]:
         ds_config["zero_optimization"] = {"stage": spec.zero_stage}
     if spec.seed is not None:
         ds_config["seed"] = int(spec.seed)
-    if spec.sequence_parallel > 1:
+    if ranks_per_copy > 1:
         # A DeepSpeedConfig built from this dict without the SP mpu reads this key for the dp degree;
         # without it DeepSpeed checks ``train_batch_size`` against the full world size and asserts.
-        ds_config["sequence_parallel_size"] = spec.sequence_parallel
+        ds_config["sequence_parallel_size"] = ranks_per_copy
     if spec.zero_bucket_size is not None:
         zero_config = ds_config.setdefault("zero_optimization", {"stage": spec.zero_stage or 0})
         zero_config["reduce_bucket_size"] = spec.zero_bucket_size
@@ -257,6 +260,12 @@ def split_expert_param_groups(param_groups: list) -> list:
     return dense + sorted(moe, key=lambda group: group["name"])
 
 
+def _refuse_stage_checkpoint(*_args, **_kwargs):
+    raise NotImplementedError(
+        f"{stages.STAGES_ENV} does not support the engine's own checkpoints: each stage holds a part of the model"
+    )
+
+
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def initialize_training_engine(
     model,
@@ -276,6 +285,18 @@ def initialize_training_engine(
     ``mpu`` is forwarded only when it is set, so ZeRO reduces sequence-parallel
     gradients over the sequence-data-parallel group.
     """
+    layout = stages.current_layout()
+    if layout is not None and mpu is None:
+        raise ValueError(f"{stages.STAGES_ENV} needs the mpu that setup_parallel_groups returned")
+    if layout is not None and any("lora_" in name.lower() for name, _ in model.named_parameters()):
+        raise NotImplementedError(f"{stages.STAGES_ENV} does not support LoRA")
+    if layout is not None:
+        # DeepSpeed matches such a list to the parameter groups by position, and the stages have different groups.
+        params = (ds_config.get("scheduler") or {}).get("params") or {}
+        if lists := sorted(name for name, value in params.items() if isinstance(value, (list, tuple))):
+            raise ValueError(
+                f"{stages.STAGES_ENV} takes one value for all parameter groups in scheduler.params{lists}"
+            )
     ds_config = maybe_configure_broadcast_training(ds_config)
     ds_config = maybe_configure_router_replay_trace(ds_config, model, rank)
     built = None
@@ -301,6 +322,16 @@ def initialize_training_engine(
         )
     import deepspeed
 
+    from arctic_platform.common import deferred_expert_reduce
+    from arctic_platform.common import expert_reduce_to_owner
+    from arctic_platform.common import fp32_gradient_average
+    from arctic_platform.common import request_gradient_accumulator
+
+    fp32_average = fp32_gradient_average.enabled_from_env()
+    accumulate = request_gradient_accumulator.enabled_from_env()
+    expert_reduce_interval = deferred_expert_reduce.interval_from_env()
+    expert_reduce_budget = deferred_expert_reduce.budget_from_env()
+    reduce_to_owner = expert_reduce_to_owner.enabled_from_env()
     init_kwargs = {"mpu": mpu} if mpu is not None else {}
     if built is not None:
         engine, built, _, _ = deepspeed.initialize(model=model, optimizer=built, config=ds_config, **init_kwargs)
@@ -308,6 +339,33 @@ def initialize_training_engine(
         if ds_config.get("optimizer") is not None:
             init_kwargs["model_parameters"] = model.parameters()
         engine, built, _, _ = deepspeed.initialize(model=model, config=ds_config, **init_kwargs)
+    if layout is not None:
+        from arctic_platform.common import stage_optimizer
+
+        stage_optimizer.install(engine.optimizer, layout)
+        # A checkpoint of one stage holds a part of the model under file names that every stage would share.
+        engine.save_checkpoint = engine.load_checkpoint = engine.save_16bit_model = _refuse_stage_checkpoint
+    if fp32_average:
+        fp32_gradient_average.install(engine.optimizer)
+    # Refuses with the three expert-reduce switches below: it replaces them.
+    accumulator = None
+    if accumulate:
+        # A stage's caller drains right after its last backward of a request, through this attribute.
+        if layout is not None:
+            stage_optimizer.refuse_shared_hosts(layout, request_gradient_accumulator._host_name())
+        accumulator = request_gradient_accumulator.install(engine.optimizer, auto_drain=layout is None)
+        engine.optimizer.request_gradient_accumulator = accumulator
+    request_gradient_accumulator.log_arrival(accumulator)
+    if accumulator is None and request_gradient_accumulator.expert_grad_fp32_from_env():
+        raise ValueError(
+            f"{request_gradient_accumulator.FP32_GRAD_ENV}=1 needs {request_gradient_accumulator.ENV}=host: only the "
+            "request gradient accumulator takes the FP32 expert weight gradients"
+        )
+    if expert_reduce_interval is not None or expert_reduce_budget is not None:
+        deferred_expert_reduce.install(engine.optimizer, expert_reduce_interval, budget=expert_reduce_budget)
+    # Refuses when the deferred exchange is set: it would see no expert chunk once slices go to their owners.
+    if reduce_to_owner:
+        expert_reduce_to_owner.install(engine.optimizer)
     return engine, built, choice
 
 

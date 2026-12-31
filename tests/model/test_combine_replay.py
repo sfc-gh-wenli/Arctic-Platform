@@ -14,6 +14,7 @@
 # limitations under the License.
 """A checkpointed block's recompute replays its combine instead of communicating again, with unchanged gradients."""
 
+import gc
 import logging
 
 import pytest
@@ -138,6 +139,70 @@ def test_a_forward_with_no_backward_does_not_feed_the_next_forward():
     with set_checkpoint_early_stop(False):
         checkpoint(reference, x2_ref, use_reentrant=False).sum().backward()
     torch.testing.assert_close(x2.grad, x2_ref.grad, rtol=0, atol=0)
+
+
+def test_the_tracked_frame_replaces_a_failed_lookup(monkeypatch):
+    """Without the private hook lookup, forwards that wait together still get their own outputs back."""
+    import arctic_platform.model.implementations.moe.distributed.combine_replay as replay_mod
+
+    replay_mod.require_checkpoint_frames()
+    monkeypatch.setattr(replay_mod, "_frame_of_top_hook", lambda: (None, True))
+    monkeypatch.setattr(replay_mod, "_frame_lookup_failed", False)
+    replay_mod.require_checkpoint_frames()
+    test_two_forwards_before_the_first_backward_replay_that_forward()
+    assert not replay_mod._frame_lookup_failed  # the tracked frame was found
+    monkeypatch.setattr(replay_mod, "_checkpoint_context", lambda: None)
+    with pytest.raises(RuntimeError, match="does not expose checkpoint frames"):
+        replay_mod.require_checkpoint_frames()
+    assert replay_mod._frame_lookup_failed
+
+
+@pytest.mark.parametrize("private_lookup", [True, False])
+def test_three_forwards_wait_for_their_backwards(monkeypatch, private_lookup):
+    if not private_lookup:
+        monkeypatch.delattr(torch._C._autograd, "_top_saved_tensors_default_hooks")
+    torch.manual_seed(0)
+    replay = CombineReplay()
+    block = _Block(replay)
+    reference = _Block(None)
+    reference.load_state_dict(block.state_dict())
+    inputs = [torch.randn(6, 4, requires_grad=True) for _ in range(3)]
+    calls.update(forward=0, backward=0)
+    with set_checkpoint_early_stop(False):
+        outputs = [checkpoint(block, x, use_reentrant=False) for x in inputs]
+    assert replay._outside is None and len(replay._by_forward) == 3
+    for index, x in enumerate(inputs):
+        block.zero_grad()
+        outputs[index].sum().backward()
+        assert calls == {"forward": 6, "backward": 2 * (index + 1)}
+        got = [x.grad] + [p.grad for p in block.parameters()]
+        reference.zero_grad()
+        alone = x.detach().requires_grad_()
+        before = dict(calls)
+        reference(alone).sum().backward()
+        calls.update(before)
+        for value, want in zip(got, [alone.grad] + [p.grad for p in reference.parameters()]):
+            assert torch.equal(value, want)
+
+
+@pytest.mark.parametrize("aborted", [False, True])
+def test_a_dropped_forward_frees_what_it_kept(aborted):
+    """No recompute, or one that stops before its replays, leaves kept outputs; they must not hold the graph."""
+    replay = CombineReplay()
+    block = _Block(replay)
+    with set_checkpoint_early_stop(False):
+        output = checkpoint(block, torch.randn(6, 4, requires_grad=True), use_reentrant=False)
+    if aborted:
+
+        def fail(_module, _args):
+            raise ValueError("injected failure")
+
+        with block.up.register_forward_pre_hook(fail), pytest.raises(ValueError, match="injected failure"):
+            output.sum().backward()
+    assert len(replay._by_forward) == 1
+    del output
+    gc.collect()
+    assert len(replay._by_forward) == 0
 
 
 def test_missing_checkpoint_frame_warns_and_refuses_a_second_forward(monkeypatch, caplog):

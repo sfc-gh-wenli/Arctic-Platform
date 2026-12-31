@@ -10,6 +10,8 @@ same fold in backward.
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import torch
 import torch.nn.functional as F
 
@@ -107,3 +109,12 @@ def gather_token_rows(hidden_states: torch.Tensor, token_indices: torch.Tensor) 
     if triton is None or not hidden_states.is_cuda or hidden_states.ndim != 2:
         return hidden_states.index_select(0, token_indices)
     return _GatherTokenRows.apply(hidden_states, token_indices)
+
+
+def fold_hosts(parts: Sequence[torch.Tensor]) -> torch.Tensor:
+    """The sums of a token's rows on each virtual host onto one row: the last level of a combine across hosts, which
+    adds from zero, in host order, in FP32 and rounds once to the parts' dtype."""
+    total = torch.zeros(parts[0].shape, dtype=torch.float32, device=parts[0].device)
+    for part in parts:
+        total.add_(part)
+    return total.to(parts[0].dtype)

@@ -409,3 +409,94 @@ class TestStickyPlacement:
             await sch.shutdown()
 
         asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Placement by live context (ARCTIC_STICKY_PLACE_BY_CONTEXT)
+# ---------------------------------------------------------------------------
+
+def _place_tokens(sch: Scheduler, key: str, idx: int, n_tokens: int) -> None:
+    """Send a ``n_tokens``-token turn of ``key`` to worker ``idx`` by making it the only worker available."""
+    others = [k for k in range(len(sch._workers)) if k != idx]
+    for k in others:
+        sch.mark_worker_unavailable(k)
+    sch.submit(list(range(n_tokens)), {}, routing_key=key)
+    for k in others:
+        sch.mark_worker_available(k)
+    assert sch._keys[key] == idx
+
+
+async def _one_long_key_on_0_two_short_keys_on_1(sch: Scheduler, workers: list[_Worker]) -> None:
+    _place_tokens(sch, "long", 0, 1000)
+    _place_tokens(sch, "short-a", 1, 10)
+    _place_tokens(sch, "short-b", 1, 10)
+    for worker in workers:
+        for call in worker.calls:
+            call.set_result({"text": "turn done"})
+    await _settle()
+
+
+class TestPlacementByContext:
+    @pytest.mark.parametrize("by_context, expected", [(False, 0), (True, 1)])
+    def test_new_key_goes_to_worker_with_fewest_live_tokens(self, monkeypatch, by_context, expected):
+        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", by_context)
+
+        async def run() -> None:
+            workers = [_Worker(), _Worker()]
+            sch = Scheduler(workers, capacity=8)
+            await _one_long_key_on_0_two_short_keys_on_1(sch, workers)
+            assert [(ws.live_keys(), ws.live_tokens) for ws in sch._workers] == [(1, 1000), (2, 20)]
+            sch.submit([1, 2, 3], {}, routing_key="new")
+            assert sch._keys["new"] == expected
+            await sch.shutdown()
+
+        asyncio.run(run())
+
+    def test_a_key_counts_its_latest_prompt_and_its_tokens_expire_with_it(self, monkeypatch):
+        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", True)
+        clock = [1000.0]
+        monkeypatch.setattr(scheduler_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+        async def run() -> None:
+            workers = [_Worker(), _Worker()]
+            sch = Scheduler(workers, capacity=8)
+            await _one_long_key_on_0_two_short_keys_on_1(sch, workers)
+            sch.submit(list(range(30)), {}, routing_key="short-a")  # its next turn: the longer prompt replaces the shorter
+            assert sch._workers[1].live_tokens == 40
+            workers[1].calls[-1].set_result({"text": "turn done"})
+            await _settle()
+            clock[0] += scheduler_module._KEY_IDLE_S
+            assert [(ws.live_keys(), ws.live_tokens) for ws in sch._workers] == [(0, 0), (0, 0)]
+            await sch.shutdown()
+
+        asyncio.run(run())
+
+    def test_text_prompts_keep_fewest_keys_before_fewest_active(self, monkeypatch):
+        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", True)
+
+        async def run() -> None:
+            workers = [_Worker(), _Worker()]
+            sch = Scheduler(workers, capacity=8)
+            await _three_keys_between_turns_on_0_one_mid_turn_on_1(sch, workers)
+            # Worker 0: three keys, none active. Worker 1: one key, one active. Text prompts count no tokens.
+            sch.submit("e turn 1", {}, routing_key="e")
+            assert sch._keys["e"] == 1
+            await sch.shutdown()
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("by_context", [False, True])
+    def test_a_prompt_the_worker_rejects_does_not_stall_the_queue(self, monkeypatch, by_context):
+        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", by_context)
+
+        async def run() -> None:
+            workers = [_Worker()]
+            sch = Scheduler(workers, capacity=1)
+            sch.submit(None, {}, routing_key="bad")
+            workers[0].calls[-1].set_exception(ValueError("invalid prompt"))
+            await _settle()
+            sch.submit([1, 2], {}, routing_key="good")
+            assert len(workers[0].calls) == 2
+            await sch.shutdown()
+
+        asyncio.run(run())

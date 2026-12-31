@@ -24,6 +24,8 @@ from arctic_platform.model.loader import LoadedModel
 from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import freeze_fp8_weights_and_scales
 from arctic_platform.model.loader import select_loader
+from arctic_platform.model.parallel.stages import STAGES_ENV
+from arctic_platform.model.parallel.stages import requested_stages
 from arctic_platform.model.patch import apply_patches
 
 
@@ -31,6 +33,11 @@ def build_model(spec: ModelSpec, parallel_groups: Any | None = None) -> LoadedMo
     """Run the spec's resolved loader, apply its patches, and return the result."""
     allocation = allocate_gpu_mem_preallocation(spec.debug)
     ctx = LoaderContext(spec=spec, parallel_groups=parallel_groups)
+    if requested_stages() > 1:
+        if ctx.hf_model_family != "glm5_next" or spec.parallelism.expert_parallel <= 1:
+            raise NotImplementedError(f"{STAGES_ENV} supports expert-parallel GLM-5.3-Flash only")
+        if spec.patches.peft is not None:
+            raise NotImplementedError(f"{STAGES_ENV} does not support LoRA")
     loaded = select_loader(ctx)(ctx)
     apply_patches(loaded, ctx)
     freeze_fp8_weights_and_scales(loaded.model)

@@ -481,7 +481,7 @@ def test_hf_export_delegates_only_master_replica_to_cpu_gather(monkeypatch, rank
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda ep_group: group_ranks)
     calls = []
 
-    def gather(tensor, ep_group, *, is_master, max_gather_bytes=64 * 1024 * 1024):
+    def gather(tensor, ep_group, *, is_master, max_gather_bytes=64 * 1024 * 1024, seconds=None):
         calls.append((tensor, ep_group, is_master, max_gather_bytes))
         return tensor.detach().cpu().contiguous()
 

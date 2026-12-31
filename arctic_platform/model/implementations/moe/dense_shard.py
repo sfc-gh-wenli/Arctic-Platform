@@ -330,18 +330,20 @@ class ShardedModule:
     # -- weight export: the members' placeholders --
 
     def fill_placeholders(self) -> None:
-        """Each member's placeholder holds its whole value on global rank 0, gathered there over the shard group
-        (collective over it). A group without rank 0 does nothing: only rank 0 exports."""
+        """Each member's placeholder holds its whole value on the exporting rank (global rank 0, or this stage's
+        master), gathered there over the shard group (collective over it). A group without that rank does nothing."""
+        from arctic_platform.model.implementations.moe.stage_export import export_master_rank
         from arctic_platform.model.weight_export import wait_for_export_collective
 
-        if 0 not in dist.get_process_group_ranks(self.group):
+        master = export_master_rank()
+        if master not in dist.get_process_group_ranks(self.group):
             return
-        exporting = dist.get_rank() == 0
+        exporting = dist.get_rank() == master
         for bucket in self.buckets:
             shard = bucket.shard.detach().contiguous()
             full = torch.empty(bucket.total, dtype=shard.dtype, device=shard.device) if exporting else None
             parts = list(full.view(self.world, -1).unbind(0)) if full is not None else None
-            dist.gather(shard, parts, dst=0, group=self.group)
+            dist.gather(shard, parts, dst=master, group=self.group)
             if full is None:
                 wait_for_export_collective(shard)
                 continue

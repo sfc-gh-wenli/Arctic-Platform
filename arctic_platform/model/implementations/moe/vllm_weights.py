@@ -201,6 +201,9 @@ def vllm_layer_converter(model: nn.Module):
 def build_iter_full_vllm_weights(model: nn.Module):
     """Iterator yielding ``(vllm_name, full_tensor)`` on rank 0 for weight sync."""
     from arctic_platform.model.implementations.moe.expert_placement import cat_expert_shards
+    from arctic_platform.model.implementations.moe.stage_export import export_master_rank
+    from arctic_platform.model.implementations.moe.stage_export import iter_staged_export
+    from arctic_platform.model.implementations.moe.stage_export import stage_layout
 
     convert_layer = vllm_layer_converter(model)
 
@@ -238,7 +241,7 @@ def build_iter_full_vllm_weights(model: nn.Module):
         return -1
 
     def _iter():
-        is_master = dist.get_rank() == 0
+        is_master = dist.get_rank() == export_master_rank()
         # The sampler keeps these from its own load. DeepSeek-V4.1's Engram table could not be gathered anyway: NCCL has
         # no type for its UE8M0 scales, and its EP shards are uneven.
         skipped = weight_sync_skip_rule(model)
@@ -285,6 +288,11 @@ def build_iter_full_vllm_weights(model: nn.Module):
             for name, tensor in layer_sd.items():
                 out_name = to_vllm_vlm_name(name) if is_vlm else name
                 yield out_name, tensor
+
+        layout = stage_layout()
+        if layout is not None:
+            yield from iter_staged_export(model, layout, by_layer, export_layer)
+            return
 
         ordered_layers: list[int] = []
         if -1 in by_layer:

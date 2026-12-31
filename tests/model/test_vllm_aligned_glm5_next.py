@@ -1275,6 +1275,48 @@ def test_the_moe_alternates_between_dispatch_and_gather_call_by_call(monkeypatch
     assert not glm5_next._moe_dispatch()
 
 
+def test_the_profile_line_sums_each_phase_in_device_and_host_seconds(monkeypatch, caplog):
+    import itertools
+    import json
+    import logging
+    import time
+
+    from arctic_platform.model.implementations.vllm_aligned import glm5_next
+    from tests.model.test_phase_timer import fake_cuda
+
+    syncs = fake_cuda(monkeypatch)
+    # Every clock read takes one second, and so does every read of the device's peak memory.
+    ticks = itertools.count()
+    monkeypatch.setattr(time, "perf_counter", lambda: float(next(ticks)))
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: int(time.perf_counter()) * 0)
+    for name in ("memory_reserved", "memory_allocated"):
+        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: {})
+    monkeypatch.setattr(glm5_next, "_host_memory", lambda: {})
+    monkeypatch.setenv(glm5_next.PROFILE_ENV, "1")
+    monkeypatch.setenv(glm5_next.PROFILE_SYNC_ENV, "1")
+    monkeypatch.setitem(glm5_next._CALL, "index", -1)
+
+    glm5_next._log_phases(8)
+    with glm5_next._phase("layers"):
+        with glm5_next._phase("mlp"):
+            inner = len(syncs)
+        with glm5_next._phase("mlp"):
+            pass
+    assert inner == 2 and len(syncs) == 6  # the sync mode synchronizes the device on both sides of every phase
+    with caplog.at_level(logging.WARNING, logger=glm5_next.__name__):
+        glm5_next._log_phases(16)
+
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("vllm_aligned profile: tokens=8 "))
+    totals = json.loads(line.removeprefix("vllm_aligned profile: tokens=8 "))
+    # A phase runs from its start event to its end event (host: clock read to clock read): its own peak-memory read
+    # at entry is inside, the one at exit is after it. Each "mlp" is 3 s and both count; "layers" holds them.
+    assert (totals["fwd.mlp"], totals["host.fwd.mlp"]) == (6.0, 6.0)
+    assert (totals["fwd.layers"], totals["host.fwd.layers"]) == (15.0, 15.0)
+    assert {"mem.fwd.layers", "mem.fwd.mlp"} <= set(totals)
+
+
 def test_a_planned_call_with_the_stock_plan_gradient_returns_exact_values_with_the_stock_gradient(monkeypatch):
     import types
 

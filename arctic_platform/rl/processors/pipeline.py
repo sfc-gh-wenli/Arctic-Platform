@@ -52,10 +52,13 @@ first use.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from numbers import Real
 from typing import Any
 
 import torch
+
+import arctic_platform.debug.grad_digest as grad_digest
 
 # Shared registries live in arctic_platform.common.registry (used by RL + SFT).
 from arctic_platform.common.registry import LOSS_FNS  # noqa: F401  # re-exported
@@ -67,6 +70,7 @@ from arctic_platform.common.utils.batch import BATCH_DIM_CONTEXT_KEYS
 from arctic_platform.common.utils.batch import META_FWD_SCALAR_KEYS
 from arctic_platform.common.utils.batch import _reject_meta_fwd_scalars_on_batch
 from arctic_platform.common.utils.tiled_logits import logprobs_entropy_from_flat_logits
+from arctic_platform.debug import phase_timer
 from arctic_platform.debug.training import maybe_begin_router_replay_call
 from arctic_platform.debug.training import maybe_cleanup_router_replay_on_failure
 from arctic_platform.debug.training import maybe_complete_router_replay_call
@@ -383,6 +387,115 @@ def dump_dict_payload(payload: dict, tag: str):
 c = 0
 
 
+def _without_unused_entropy(meta: dict) -> dict:
+    # Skip entropy computation when it cannot affect the loss (entropy_coeff == 0).
+    # Entropy is expensive: it requires a full-vocab softmax. In the non-zorro path
+    # it is built by ``compute_entropy_and_logprobs_post``; in the zorro path it is
+    # computed inside the model forward, which reads ``calculate_entropy`` from
+    # engine kwargs. Only override when ``actor_config`` explicitly carries an
+    # ``entropy_coeff`` (i.e. the update_actor / loss path); the fwd-no-grad
+    # ``compute_log_prob`` passes intentionally request entropy for logging and do
+    # not send ``actor_config``, so they are left untouched. A fresh dict so the
+    # shared per-call meta is not mutated across GAS microbatches.
+    entropy_flag = meta.get("calculate_entropy")
+    if entropy_flag:
+        actor_config = meta.get("actor_config")
+        if isinstance(actor_config, dict) and "entropy_coeff" in actor_config:
+            try:
+                entropy_used = float(actor_config["entropy_coeff"]) != 0.0
+            except (TypeError, ValueError):
+                entropy_used = bool(actor_config["entropy_coeff"])
+            if not entropy_used:
+                meta = {**meta, "calculate_entropy": False}
+    return meta
+
+
+def _forward_inputs(
+    batch: dict, meta: dict, config: dict, loss_object: BaseLoss | None, validate_loss_callback: bool
+) -> tuple[dict, list[str]]:
+    """The engine's keyword arguments, and the names of the model outputs the posts and the loss read."""
+    fwd_kwargs = _engine_forward_kwargs(batch, meta)
+    output_keys = ["logits", "logprobs", "entropy", "loss"]
+    if loss_object is not None:
+        context = {**meta, **batch}
+        if validate_loss_callback:
+            loss_object.validation_callback(context, config)
+        loss_object.model_forward_callback(fwd_kwargs, context, config, output_keys)
+    return fwd_kwargs, output_keys
+
+
+def _select_outputs(outputs, output_keys: list[str]) -> dict[str, Any]:
+    model_outputs: dict[str, Any] = {}
+    for key in output_keys:
+        value = outputs.get(key) if isinstance(outputs, dict) else getattr(outputs, key, None)
+        if value is not None:
+            model_outputs[key] = value
+    return model_outputs
+
+
+def _run_posts(post_names, model_outputs: dict, batch: dict, meta: dict, device: str) -> tuple[dict, dict]:
+    """Run the post-processors, adding what each computes to ``model_outputs``. Returns that and the loss's meta."""
+    post_process_outputs: dict[str, Any] = {}
+    # Later posts in this call may read earlier posts' outputs. Copy so the
+    # worker's shared GAS ``meta`` is not mutated.
+    post_meta = {**meta}
+    for name in post_names:
+        fn = _resolve_fn(POST_PROCESSORS, name)
+        step_outputs = fn(model_outputs, batch, post_meta, device)
+        post_process_outputs.update(**step_outputs)
+        post_meta.update(**step_outputs)
+        model_outputs.update(**step_outputs)
+    return post_process_outputs, post_meta
+
+
+@dataclass
+class PackedCall:
+    """One packed model call whose forward the caller runs itself: ``engine(**fwd_kwargs)`` in train mode."""
+
+    fwd_kwargs: dict
+    batch: dict
+    meta: dict
+    output_keys: list[str]
+
+
+def begin_packed_call(
+    batch: dict, meta: dict, processing: dict, *, loss_object: BaseLoss, validate_loss_callback: bool = True
+) -> PackedCall:
+    """What ``run_pipeline(backward="loss_only", pack=False)`` does before the forward of an already packed window.
+
+    With :func:`finish_packed_call` it splits that call around the forward, for a schedule that runs other calls
+    between a forward and its backward. The result and the loss tensor are the same as ``run_pipeline``'s.
+    """
+    if "cu_seqlens" in batch or "cu_seqlens" not in meta:
+        raise ValueError("a packed call carries cu_seqlens in meta, not in batch")
+    if meta.get("zorro_train_enable", False):
+        raise ValueError("a packed call cannot run with zorro_train_enable")
+    batch = dict(batch)
+    meta = _normalize_meta_fwd_scalars(batch, meta)
+    _require_loss_fn(processing, backward="loss_only")
+    meta = _without_unused_entropy(meta)
+    fwd_kwargs, output_keys = _forward_inputs(
+        batch, meta, processing.get("config", {}), loss_object, validate_loss_callback
+    )
+    return PackedCall(fwd_kwargs, batch, meta, output_keys)
+
+
+def finish_packed_call(outputs, call: PackedCall, processing: dict, device: str, *, loss_object: BaseLoss) -> dict:
+    """Post-processors and loss for a call's model outputs. The caller times it, scales ``loss_tensor``
+    and runs the backward."""
+    model_outputs = _select_outputs(outputs, call.output_keys)
+    post_outputs, post_meta = _run_posts(processing.get("post", []), model_outputs, call.batch, call.meta, device)
+    loss, metrics = loss_object.loss(model_outputs, call.batch, post_meta, processing.get("config", {}), device)
+    loss_object.output_callback(model_outputs)
+    return {
+        "avg_loss": loss.detach().cpu().item(),
+        "metrics": detensorize(dict(metrics)),
+        "batch": dict(model_outputs) or post_outputs,  # as run_pipeline when the callback leaves nothing
+        "loss_tensor": loss,
+    }
+
+
+@phase_timer.aborts_call
 @maybe_cleanup_router_replay_on_failure(runtime=True)
 def run_pipeline(
     engine,
@@ -498,25 +611,7 @@ def run_pipeline(
     post_names = processing.get("post", [])
     config = processing.get("config", {})
 
-    # Skip entropy computation when it cannot affect the loss (entropy_coeff == 0).
-    # Entropy is expensive: it requires a full-vocab softmax. In the non-zorro path
-    # it is built by ``compute_entropy_and_logprobs_post``; in the zorro path it is
-    # computed inside the model forward, which reads ``calculate_entropy`` from
-    # engine kwargs. Only override when ``actor_config`` explicitly carries an
-    # ``entropy_coeff`` (i.e. the update_actor / loss path); the fwd-no-grad
-    # ``compute_log_prob`` passes intentionally request entropy for logging and do
-    # not send ``actor_config``, so they are left untouched. A fresh dict so the
-    # shared per-call meta is not mutated across GAS microbatches.
-    entropy_flag = meta.get("calculate_entropy")
-    if entropy_flag:
-        actor_config = meta.get("actor_config")
-        if isinstance(actor_config, dict) and "entropy_coeff" in actor_config:
-            try:
-                entropy_used = float(actor_config["entropy_coeff"]) != 0.0
-            except (TypeError, ValueError):
-                entropy_used = bool(actor_config["entropy_coeff"])
-            if not entropy_used:
-                meta = {**meta, "calculate_entropy": False}
+    meta = _without_unused_entropy(meta)
 
     # --- forward ---
     pack_with_unpad = True  # XXX: make configurable?
@@ -568,16 +663,11 @@ def run_pipeline(
     pr0(f"effective {batch['input_ids'].shape=}")
     prof_fwd = ProfilerContext(type=PROFILER_TYPE, name="FWD")
     tname = timers.start(f"pipe fwd {rank}")
-    with prof_fwd():
+    phase_timer.begin_call(engine)
+    with prof_fwd(), phase_timer.phase("fwd"):
         # Zorro reads calculate_entropy from engine kwargs. Loss tensors stay
         # on batch and meta for posts and losses.
-        fwd_kwargs = _engine_forward_kwargs(batch, meta)
-        output_keys = ["logits", "logprobs", "entropy", "loss"]
-        if loss_object is not None:
-            context = {**meta, **batch}
-            if validate_loss_callback:
-                loss_object.validation_callback(context, config)
-            loss_object.model_forward_callback(fwd_kwargs, context, config, output_keys)
+        fwd_kwargs, output_keys = _forward_inputs(batch, meta, config, loss_object, validate_loss_callback)
         maybe_begin_router_replay_call(engine, fwd_kwargs, backward=backward)
         if backward is False:
             engine.eval()
@@ -593,28 +683,13 @@ def run_pipeline(
     see_memory_usage("after fwd", force=True)
     prof_fwd.report()
 
-    model_outputs: dict[str, Any] = {}
-    for key in output_keys:
-        value = outputs.get(key) if isinstance(outputs, dict) else getattr(outputs, key, None)
-        if value is not None:
-            model_outputs[key] = value
+    model_outputs = _select_outputs(outputs, output_keys)
 
     # --- post-forward ---
     prof_post_fwd = ProfilerContext(type=PROFILER_TYPE, name="POST-FWD")
     tname = timers.start(f"pipe post-fwd {rank}")
-    post_process_outputs = dict()
-    # Later posts in this call may read earlier posts' outputs. Copy so the
-    # worker's shared GAS ``meta`` is not mutated.
-    post_meta = {**meta}
-    with prof_post_fwd():
-        for name in post_names:
-            # tname_post = timers.start(f"pipe post-fwd [{name}]")
-            fn = _resolve_fn(POST_PROCESSORS, name)
-            step_outputs = fn(model_outputs, batch, post_meta, device)
-            post_process_outputs.update(**step_outputs)
-            post_meta.update(**step_outputs)
-            model_outputs.update(**step_outputs)
-            # timers.stop_and_print_elapsed(tname_post)
+    with prof_post_fwd(), phase_timer.phase("loss"):
+        post_process_outputs, post_meta = _run_posts(post_names, model_outputs, batch, meta, device)
     timers.stop_and_print_elapsed(tname)
     prof_post_fwd.report()
 
@@ -629,7 +704,7 @@ def run_pipeline(
         tname = timers.start(f"pipe loss {rank}")
 
         prof_loss = ProfilerContext(type=PROFILER_TYPE, name="LOSS")
-        with prof_loss():
+        with prof_loss(), phase_timer.phase("loss"):
             loss, metrics = loss_object.loss(model_outputs, batch, post_meta, config, device)
         timers.stop_and_print_elapsed(tname)
         prof_loss.report()
@@ -641,7 +716,7 @@ def run_pipeline(
 
             prof_bwd = ProfilerContext(type=PROFILER_TYPE, name="BWD")
             tname = timers.start(f"pipe bwd {rank}")
-            with prof_bwd():
+            with prof_bwd(), phase_timer.phase("bwd"):
 
                 # GRAD-FIX: Arctic's user-side loss is already normalized as
                 # (sum_pg_micro / T_global * dp_size) — i.e., when SUMMED across
@@ -658,6 +733,7 @@ def run_pipeline(
 
             timers.stop_and_print_elapsed(tname)
             prof_bwd.report()
+            grad_digest.log_digest(engine)
 
         result = {
             "avg_loss": loss.detach().cpu().item(),
@@ -695,6 +771,8 @@ def run_pipeline(
         dump_dict_payload(pipeline_outputs["batch"], "post-fwd[after detensorize]")
 
     timers.stop_and_print_elapsed(tname_e2e)
+    if backward != "loss_only":
+        phase_timer.end_call()
 
     return pipeline_outputs
 
@@ -740,6 +818,8 @@ def _run_pipeline_with_packing(
     captured_metrics: list[dict] = []
     collected_batch: dict[str, list[torch.Tensor]] = {}
 
+    # The caller backpropagates the sum of the micro-batches' losses once: one timed call.
+    phase_timer.merge_calls(backward == "loss_only")
     for i, mb in enumerate(mb_list.mbs):
         packed = pack_sequences(mb)
         pack_meta = packed.pop("_pack_meta")
@@ -803,6 +883,7 @@ def _run_pipeline_with_packing(
                 unpacked = unpack_sequences(v_1d, pack_meta)
                 collected_batch.setdefault(k, []).append(unpacked)
 
+    phase_timer.merge_calls(False)
     # Restore original sequence order if microbatches were reordered
     idx = None
     if mb_list.backward_indices is not None:

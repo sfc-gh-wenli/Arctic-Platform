@@ -45,12 +45,15 @@ from typing import Tuple
 
 import torch
 
+from arctic_platform.debug import phase_timer
 from arctic_platform.model.config import ActivationOffloadConfig
 from arctic_platform.model.config import PinMemoryMaxSize
 from arctic_platform.model.implementations.gpu.pinned_staging_cache import PoolKey
 from arctic_platform.model.implementations.gpu.pinned_staging_cache import _PinnedCacheStats
 from arctic_platform.model.implementations.gpu.pinned_staging_cache import _PinnedEntry
 from arctic_platform.model.implementations.gpu.pinned_staging_cache import _PinnedStagingCache
+from arctic_platform.model.parallel.stages import STAGES_ENV
+from arctic_platform.model.parallel.stages import requested_stages
 
 logger = logging.getLogger(__name__)
 
@@ -393,14 +396,21 @@ class ActivationOffloadManager:
         self._append_order(slot_id)
         offload_index = len(self._order) - 1 - self.keep_last_n
         if offload_index >= 0:
+            span = phase_timer.open_detail("offload") if phase_timer.DETAIL_ON else None
             self._start_offload(self._slots[self._order[offload_index]])
+            if span is not None:
+                span.close()
         return (True, slot_id)
 
     def unpack(self, payload):
         offloaded, value = payload
         if not offloaded:
             return value
-        return self._pull(value)
+        span = phase_timer.open_detail("reload") if phase_timer.DETAIL_ON else None
+        tensor = self._pull(value)
+        if span is not None:
+            span.close()
+        return tensor
 
     def _start_offload(self, slot: _Slot) -> None:
         if slot.offloaded or slot.gpu is None:
@@ -550,6 +560,9 @@ def install_activation_offload(
     if tensor_size_threshold is not None:
         config_values["tensor_size_threshold"] = tensor_size_threshold
     resolved = config or ActivationOffloadConfig(**config_values)
+    if requested_stages() > 1:
+        # The manager keeps one forward's slots and expects its backward next; stages run forwards ahead.
+        raise ValueError(f"activation offload is not supported with {STAGES_ENV}")
     attached_manager: Optional[ActivationOffloadManager] = getattr(model, _MANAGER_ATTR, None)
     if manager is not None and attached_manager is not None and manager is not attached_manager:
         raise ValueError(

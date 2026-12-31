@@ -20,13 +20,16 @@ from __future__ import annotations
 import functools
 import importlib.util
 import math
+import os
 import types
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from arctic_platform.debug import phase_timer
 from arctic_platform.model.implementations.fp8 import compute_weight
 from arctic_platform.model.implementations.glm52.models.glm_moe_dsa.sparse_mla_attention import (
     fused_sparse_mla_backward_available,
@@ -37,6 +40,7 @@ from arctic_platform.model.implementations.glm52.models.glm_moe_dsa.sparse_mla_a
 from arctic_platform.model.implementations.glm52.models.kernels import fp8_indexer
 from arctic_platform.model.implementations.glm52.models.kernels.sparse_mla_flashmla import flash_mla_available
 from arctic_platform.model.implementations.glm53 import SPARSE_MLA_BACKENDS
+from arctic_platform.model.implementations.gpu.core_replay import CoreReplay
 from arctic_platform.model.implementations.gpu.packing import cu_seqlens_from_position_ids
 from arctic_platform.model.implementations.gpu.sp.collectives import gather_sequence
 from arctic_platform.model.implementations.gpu.sp.collectives import sequence_head_all_to_all
@@ -46,16 +50,39 @@ from arctic_platform.model.implementations.gpu.sp.gated_delta_net import _packed
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import _shard_convolution_parameter
 from arctic_platform.model.implementations.moe.logging_utils import get_logger
 from arctic_platform.model.implementations.moe.vlm import get_language_model
+from arctic_platform.model.parallel.stages import current_layout
+
+from . import kda_state_chain
 
 _GLOBAL_POSITION_IDS = "_ap_glm53_global_position_ids"
 _GLOBAL_CU_SEQLENS = "_ap_glm53_global_cu_seqlens"
+_KDA_CHAIN_SLICE = "_ap_glm53_kda_chain_slice"
+
 # Bound one fp32 gathered-key tile while recomputing reference sparse-MLA backward.
 _REFERENCE_SPARSE_MLA_TILE_BYTES = 1 << 30
 _INDEXER_SCORE_CHUNK_BYTES = 512 * 1024 * 1024
 # Query rows per fused-scorer chunk keep the FP32 [rows, pools] score block near 1 GiB.
 _SCORE_BUDGET_BYTES = 1 << 30
+# "1": the indexer selects for all one-token rows (each padding token is one) in one tensor operation, not row by row.
+BATCH_ONE_TOKEN_ROWS_ENV = "ARCTIC_GLM53_BATCH_ONE_TOKEN_ROWS"
 
 
+class PackedRows(NamedTuple):
+    """One call's packed rows. The backbone passes it to every layer as ``packed_rows``: an argument, so a checkpoint
+    keeps it for the layer's recompute, which can run after another call's forward."""
+
+    cu_seqlens: torch.Tensor | None  # of the whole line, padding tokens as one-token rows
+    chain_slice: object | None = None  # this GPU's slice of the KDA state chain; None: whole-line heads
+
+
+def _packed_rows(attention, packed_rows: PackedRows | None) -> PackedRows:
+    """The caller's rows, or those set on the module by a caller that runs it without the backbone."""
+    if packed_rows is not None:
+        return packed_rows
+    return PackedRows(getattr(attention, _GLOBAL_CU_SEQLENS, None), getattr(attention, _KDA_CHAIN_SLICE, None))
+
+
+@phase_timer.timed("sp_gather")
 @torch.no_grad()
 def _gather_sequence_no_grad(tensor: torch.Tensor, group) -> torch.Tensor:
     if group is None or dist.get_world_size(group) == 1:
@@ -73,7 +100,8 @@ def _normalize_cu_seqlens(
 ) -> torch.Tensor:
     if not torch.is_tensor(cu_seqlens) or cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
         raise ValueError("GLM-5.3 packed boundaries must be a one-dimensional tensor with at least two entries")
-    cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32)
+    # A copy: a caller that reuses its tensor for the next pack must not change what a recompute of this one reads.
+    cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32, copy=True)
     if int(cu_seqlens[0]) != 0:
         raise ValueError("GLM-5.3 packed boundaries must start at zero")
     if bool((cu_seqlens[1:] <= cu_seqlens[:-1]).any()):
@@ -130,12 +158,45 @@ def _sampler_pooled_keys(
     return _hadamard_fp8(pooled)
 
 
+def _select_one_token_rows(
+    topk_indices: torch.Tensor,
+    attention_mask: torch.Tensor,
+    global_cu_seqlens: torch.Tensor,
+    *,
+    global_length: int,
+    query_offset: int,
+    select_tail: bool,
+) -> list[tuple[int, int]]:
+    """Write this rank's one-token rows into ``topk_indices`` and return the ``(start, end)`` of all longer rows.
+
+    With ``index_kpool > 1`` a one-token row has no complete pool, so nothing is scored and a replayed selection has
+    nothing to choose. ``get_pooled_states`` returns no pool for it, so its tail, the token itself, starts at column 0.
+    A masked token, or any token without the tail, selects nothing: ``topk_indices`` already holds -1 there.
+    """
+    if select_tail:
+        device, local_length = topk_indices.device, topk_indices.shape[1]
+        # Token t is its own row exactly when t and t + 1 are both boundaries. No size here depends on device data.
+        boundary = torch.zeros(global_length + 1, dtype=torch.bool, device=device)
+        # Boundaries past this call's tokens (a recompute after another call's forward) name rows the loop skips.
+        boundary[global_cu_seqlens.long().clamp(max=global_length)] = True
+        local_boundary = boundary[query_offset : query_offset + local_length + 1]
+        one_token = local_boundary[:-1] & local_boundary[1:]
+        positions = torch.arange(query_offset, query_offset + local_length, dtype=torch.int32, device=device)
+        topk_indices[..., 0] = positions.masked_fill(~(one_token & attention_mask.bool()), -1)
+    bounds = global_cu_seqlens.tolist()  # the one device read
+    return [(start, end) for start, end in zip(bounds[:-1], bounds[1:], strict=True) if end - start > 1]
+
+
 def _replay_pools(own: torch.Tensor, own_valid: torch.Tensor, sampler: torch.Tensor) -> torch.Tensor:
     """The sampler's complete, visible pool IDs for each query that captured any, else the trainer's own; -1 unused.
 
     The chosen IDs then expand through the ordinary indexer path, with its boundaries, visibility and partial tail."""
     own = own.to(torch.int32).masked_fill(~own_valid, -1)
     return torch.where((sampler >= 0).any(-1, keepdim=True), sampler, own)
+
+
+# "1": the fused path does not score queries whose own top-k a replayed sampler selection replaces anyway.
+SKIP_REPLAYED_SCORING_ENV = "ARCTIC_GLM53_SKIP_REPLAYED_SCORING"
 
 
 def _unpadded_segment_indices(
@@ -156,6 +217,10 @@ def _unpadded_segment_indices(
     incomplete pool, so each query chunk is scored by the fused indexer kernel and picks its top-k
     there. ``query`` is ``[queries, heads, dim]`` and ``weights`` ``[queries, heads]``; returns
     segment-relative token indices in the general path's column layout, ``-1`` where unused.
+
+    Under :data:`SKIP_REPLAYED_SCORING_ENV`, a query with a usable replayed pool, or no visible pool at all, expands its
+    replayed pools without scoring: ``_replay_pools`` would keep none of the trainer's own. The chunk's other queries
+    are scored alone, at the chunk's width and top-k size, or with the whole chunk when they are over half of it.
     """
     kpool = indexer.index_kpool
     pool_keys, pool_indices, _ = indexer.get_pooled_states(packed_states=segment_states)
@@ -169,35 +234,62 @@ def _unpadded_segment_indices(
     visible_pools = torch.div(query_positions + 1, kpool, rounding_mode="floor").clamp(max=pools).to(torch.int32)
     # relu(scale * s) == scale * relu(s): the softmax scale folds into the head weights (fp8 weights carry it).
     head_weights = (weights if fp8 else weights * indexer.softmax_scale).contiguous()
-    query_by_head = query.permute(1, 0, 2)
     first_keys = torch.zeros_like(visible_pools)
     pool_offsets = torch.arange(kpool, device=query.device)
     tail_offsets = torch.arange(kpool - 1, device=query.device)
 
     out = torch.full((query.shape[0], output_width), -1, dtype=torch.int32, device=query.device)
     rows = max(1, _SCORE_BUDGET_BYTES // (4 * max(pools, 1)))
-    for start in range(0, query.shape[0], rows):
-        stop = min(start + rows, query.shape[0])
-        visible = visible_pools[start:stop]
-        width = max(int(visible.max()), 1)
-        chunk_query, chunk_weights = query_by_head[:, start:stop], head_weights[start:stop]
+    skip_replayed = replay is not None and os.environ.get(SKIP_REPLAYED_SCORING_ENV) == "1"
+    if skip_replayed:
+        replay_columns = torch.arange(min(select_k, replay.shape[1]), device=query.device)
+
+    def own_topk(queries: slice | torch.Tensor, width: int) -> torch.Tensor:
+        chunk_query, chunk_weights = query[queries], head_weights[queries]
         if fp8:
-            query_fp8, query_scales = _hadamard_fp8(query[start:stop])
-            chunk_query, chunk_weights = query_fp8.permute(1, 0, 2), chunk_weights * query_scales.squeeze(-1)
+            chunk_query, query_scales = _hadamard_fp8(chunk_query)
+            chunk_weights = chunk_weights * query_scales.squeeze(-1)
         scores = fp8_indexer.weighted_relu_scores(
-            chunk_query,
+            chunk_query.permute(1, 0, 2),
             pool_keys,
             key_scales,
             chunk_weights,
-            first_keys[start:stop],
-            visible,
+            first_keys[queries],
+            visible_pools[queries],
             width,
         )
-        chosen = fp8_indexer.topk_indices(scores, min(select_k, width))
-        valid = chosen < visible[:, None]
-        if replay is not None:
-            sampler = replay[start:stop, : chosen.shape[-1]]
-            chosen = _replay_pools(chosen, valid, sampler.masked_fill(sampler >= visible[:, None], -1))
+        return fp8_indexer.topk_indices(scores, min(select_k, width))
+
+    for start in range(0, query.shape[0], rows):
+        stop = min(start + rows, query.shape[0])
+        visible = visible_pools[start:stop]
+        score_all = True
+        if skip_replayed:
+            # Usable as in the replay below, which reads the first min(select_k, width) columns.
+            widest = visible.max()
+            sampler = replay[start:stop, :select_k].masked_fill(replay_columns >= widest.clamp(min=1), -1)
+            sampler = sampler.masked_fill(sampler >= visible[:, None], -1)
+            uncovered = (sampler < 0).all(-1) & (visible > 0)
+            # The chunk's one host read: its width and how many queries need scores.
+            widest, missing = torch.stack((widest, uncovered.sum(dtype=widest.dtype))).tolist()
+            width = max(widest, 1)
+            score_all = missing > 0 and (2 * missing > stop - start or not fp8_indexer.topk_rows_are_independent())
+        else:
+            width = max(int(visible.max()), 1)
+        if score_all:
+            chosen = own_topk(slice(start, stop), width)
+            valid = chosen < visible[:, None]
+            if replay is not None:
+                sampler = replay[start:stop, : chosen.shape[-1]]
+                chosen = _replay_pools(chosen, valid, sampler.masked_fill(sampler >= visible[:, None], -1))
+                valid = chosen >= 0
+        else:
+            chosen = sampler[:, : min(select_k, width)]
+            if missing:
+                # Their positions, ascending. A sort needs no second host read, unlike nonzero.
+                queries = uncovered.int().argsort(descending=True, stable=True)[:missing]
+                own = own_topk(start + queries, width).to(chosen.dtype)
+                chosen = chosen.index_copy(0, queries, own.masked_fill(own >= visible[queries, None], -1))
             valid = chosen >= 0
         # The sampler's order (``sort_topk_ids`` before it expands pools): ascending pool ids, unused last.
         chosen = chosen.masked_fill(~valid, pools).sort(-1).values
@@ -215,6 +307,7 @@ def _unpadded_segment_indices(
     return out
 
 
+@phase_timer.timed("indexer")
 @torch.no_grad()
 def _select_sparse_indices(
     indexer: nn.Module,
@@ -229,6 +322,7 @@ def _select_sparse_indices(
     fp8: bool = False,
 ) -> torch.Tensor:
     batch_size, local_length = hidden_states.shape[:2]
+    row_span, row_count = None, 0
     hidden_shape = (batch_size, local_length, -1, indexer.head_dim)
     query = indexer.wq_b(q_resid).view(hidden_shape)
     key = indexer.k_norm(indexer.wk(hidden_states)).view(hidden_shape).squeeze(2)
@@ -256,13 +350,31 @@ def _select_sparse_indices(
         device=hidden_states.device,
     )
     query_offset = cp_rank * local_length
-    for start_tensor, end_tensor in zip(global_cu_seqlens[:-1], global_cu_seqlens[1:], strict=True):
+    if os.environ.get(BATCH_ONE_TOKEN_ROWS_ENV) == "1" and indexer.index_kpool > 1:
+        segments = _select_one_token_rows(
+            topk_indices,
+            attention_mask,
+            global_cu_seqlens,
+            global_length=packed_states.shape[1],
+            query_offset=query_offset,
+            select_tail=indexer.index_kpool_always_select_tail,
+        )
+    else:
+        segments = zip(global_cu_seqlens[:-1], global_cu_seqlens[1:], strict=True)
+    for start_tensor, end_tensor in segments:
         start = int(start_tensor)
         end = int(end_tensor)
         local_start = max(start, query_offset)
         local_end = min(end, query_offset + local_length)
+        if row_span is not None and (local_start >= local_end or end - start > 1):
+            row_span.close(row_count)
+            row_span, row_count = None, 0
         if local_start >= local_end:
             continue
+        if phase_timer.DETAIL_ON and end - start == 1:
+            # Padding tokens are one-token rows, all on the last sequence-parallel ranks: consecutive ones are one span.
+            row_span = phase_timer.open_detail("indexer_row1") if row_count == 0 else row_span
+            row_count += 1
 
         segment_states = packed_states[:, start:end]
         valid_keys = segment_states[..., -1].bool()
@@ -356,6 +468,8 @@ def _select_sparse_indices(
             segment_topk = torch.where(segment_topk >= 0, segment_topk + start, segment_topk)
             segment_topk.masked_fill_(~attention_mask[:, query_slice, None], -1)
             topk_indices[:, query_slice] = segment_topk.to(torch.int32)
+    if row_span is not None:
+        row_span.close(row_count)
     return topk_indices
 
 
@@ -645,6 +759,7 @@ def _pad_sparse_indices(indices: torch.Tensor, multiple: int = 128) -> torch.Ten
     return F.pad(indices, (0, padded_width - width), value=-1)
 
 
+@phase_timer.timed("attn")
 def _sparse_attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -652,6 +767,7 @@ def _sparse_attention_forward(
     past_key_values=None,
     prev_topk_indices: torch.Tensor | None = None,
     indexer_pools: torch.Tensor | None = None,
+    packed_rows: PackedRows | None = None,
     **_kwargs,
 ):
     if past_key_values is not None:
@@ -688,7 +804,7 @@ def _sparse_attention_forward(
         # A recompute that must attend to the keys another forward selected (the vLLM-aligned backward).
         topk_indices = replayed
     elif self.indexer is not None:
-        global_cu_seqlens = getattr(self, _GLOBAL_CU_SEQLENS, None)
+        global_cu_seqlens = _packed_rows(self, packed_rows).cu_seqlens
         if global_cu_seqlens is None:
             global_cu_seqlens = torch.tensor(
                 [0, local_length * self._cp_world_size],
@@ -860,6 +976,7 @@ def _chunk_kda(self, query, key, value, decay, beta, cu_seqlens):
     if fp32:
         # Share each fp32 cast so autograd sums both normalization terms before rounding the gradient.
         query, key = (x / torch.sqrt(x.square().sum(-1, keepdim=True) + 1e-6) for x in (query.float(), key.float()))
+    span = phase_timer.open_detail("kda_kernel") if phase_timer.DETAIL_ON else None
     output, _ = chunk_kda(
         query,
         key,
@@ -869,21 +986,28 @@ def _chunk_kda(self, query, key, value, decay, beta, cu_seqlens):
         use_qk_l2norm_in_kernel=not fp32,
         cu_seqlens=cu_seqlens,
     )
+    if span is not None:
+        span.close()
+        if (parts := phase_timer.backward_parts()) is not None:
+            parts.cross(output, "kda_kernel_grad")
+            parts.cross(query, None)
     return output.to(value.dtype)
 
 
+@phase_timer.timed("kda")
 def _linear_attention_forward(
     self,
     hidden_states: torch.Tensor,
     cache_params=None,
     attention_mask: torch.Tensor | None = None,
+    packed_rows: PackedRows | None = None,
     **_kwargs,
 ):
     if cache_params is not None:
         raise NotImplementedError("GLM-5.3 head-parallel KDA is a training-only path")
     if hidden_states.shape[0] != 1:
         raise NotImplementedError("GLM-5.3 head-parallel KDA currently requires one packed row")
-    global_cu_seqlens = getattr(self, _GLOBAL_CU_SEQLENS, None)
+    global_cu_seqlens, chain_slice = _packed_rows(self, packed_rows)
     if global_cu_seqlens is None:
         raise RuntimeError("GLM-5.3 head-parallel KDA requires global cu_seqlens from the backbone wrapper")
     if attention_mask is not None:
@@ -891,6 +1015,10 @@ def _linear_attention_forward(
 
     batch_size, local_length = hidden_states.shape[:2]
     shape = (batch_size, local_length, self.num_heads, self.head_dim)
+    if chain_slice is not None:
+        output = kda_state_chain.chained_kda(self, hidden_states, chain_slice)
+        gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(shape)
+        return self.o_proj(self.o_norm(output, gate).reshape(batch_size, local_length, -1))
     query = self.q_proj(hidden_states).view(shape)
     key = self.k_proj(hidden_states).view(shape)
     value = self.v_proj(hidden_states).view(shape)
@@ -978,11 +1106,13 @@ def _linear_attention_forward(
     return self.o_proj(output)
 
 
+@phase_timer.timed("kda")
 def _local_linear_attention_forward(
     self,
     hidden_states: torch.Tensor,
     cache_params=None,
     attention_mask: torch.Tensor | None = None,
+    packed_rows: PackedRows | None = None,
     **_kwargs,
 ):
     if cache_params is not None:
@@ -993,7 +1123,7 @@ def _local_linear_attention_forward(
         hidden_states = hidden_states * attention_mask[..., None].to(hidden_states.dtype)
 
     batch_size, sequence_length = hidden_states.shape[:2]
-    global_cu_seqlens = getattr(self, _GLOBAL_CU_SEQLENS, None)
+    global_cu_seqlens = _packed_rows(self, packed_rows).cu_seqlens
     if global_cu_seqlens is None:
         global_cu_seqlens = torch.tensor(
             [0, sequence_length],
@@ -1032,7 +1162,7 @@ def _local_linear_attention_forward(
     return self.o_proj(output)
 
 
-def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module]):
+def _wrap_backbone_forward(backbone: nn.Module):
     original_forward = backbone.forward
 
     def forward(self, *args, **kwargs):
@@ -1061,15 +1191,17 @@ def _wrap_backbone_forward(backbone: nn.Module, parallel_modules: list[nn.Module
                     device=input_tensor.device,
                 )
             )
+        row_boundaries = cu_seqlens  # before the padding tokens become one-token rows
         cu_seqlens = _normalize_cu_seqlens(
             cu_seqlens,
             sequence_length=global_sequence_length,
             device=input_tensor.device,
         )
-        for module in parallel_modules:
-            setattr(module, _GLOBAL_POSITION_IDS, global_position_ids)
-            setattr(module, _GLOBAL_CU_SEQLENS, cu_seqlens)
-        return original_forward(*args, **kwargs)
+        phase_timer.describe_call(global_sequence_length, row_boundaries)
+        chain_slice = None
+        if self._kda_state_chain:
+            chain_slice = kda_state_chain.plan_slice(cu_seqlens, int(input_tensor.shape[1]), self._cp_group)
+        return original_forward(*args, **kwargs, packed_rows=PackedRows(cu_seqlens, chain_slice))
 
     backbone.forward = types.MethodType(forward, backbone)
 
@@ -1096,9 +1228,9 @@ def apply_context_parallelism(
     backbone._cp_group = cp_group
     backbone._cp_rank = cp_rank
     backbone._cp_world_size = cp_world_size
+    backbone._kda_state_chain = kda_state_chain.state_chain_enabled() and cp_world_size > 1
     sparse_layers = 0
     linear_layers = 0
-    parallel_modules: list[nn.Module] = []
     for layer in backbone.layers:
         attention = layer.self_attn
         attention._cp_group = cp_group
@@ -1111,11 +1243,12 @@ def apply_context_parallelism(
                 _sparse_attention_forward,
                 attention,
             )
-            parallel_modules.append(attention)
             sparse_layers += 1
         elif layer.block_type == "linear_attention":
             attention._fp32_parity = getattr(model.config, "fp32_parity", True)
             attention._fp32_kda = getattr(model.config, "fp32_kda", False)
+            if backbone._kda_state_chain:
+                attention._kda_state_replay = CoreReplay()
             if attention.num_heads % cp_world_size:
                 raise ValueError(
                     f"GLM-5.3 KDA heads ({attention.num_heads}) must be divisible by CP size ({cp_world_size})"
@@ -1124,17 +1257,18 @@ def apply_context_parallelism(
                 _linear_attention_forward if cp_size > 1 else _local_linear_attention_forward,
                 attention,
             )
-            parallel_modules.append(attention)
             linear_layers += 1
 
-    if not sparse_layers:
+    if not sparse_layers and current_layout() is None:  # one stage may hold KDA layers only
         raise TypeError("GLM-5.3 model exposes no sparse-attention layers")
-    _wrap_backbone_forward(backbone, parallel_modules)
+    _wrap_backbone_forward(backbone)
     get_logger().info(
-        "Applied GLM-5.3 sparse MLA and context parallelism (cp_size=%d, sparse_layers=%d, KDA_layers=%d)",
+        "Applied GLM-5.3 sparse MLA and context parallelism (cp_size=%d, sparse_layers=%d, KDA_layers=%d, "
+        "KDA_state_chain=%s)",
         cp_world_size,
         sparse_layers,
         linear_layers,
+        backbone._kda_state_chain,
     )
 
 

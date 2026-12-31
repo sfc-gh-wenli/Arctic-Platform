@@ -108,6 +108,8 @@ from .pipeline import identity_post
 from .pipeline import metric_is_summed
 from .pipeline import register_loss_fn
 from .pipeline import register_post_processor
+from .pipeline import begin_packed_call
+from .pipeline import finish_packed_call
 from .pipeline import run_pipeline
 
 # SFT loss + pipeline (importing registers "sft" / "sft_ce" into LOSS_FNS)
@@ -150,6 +152,8 @@ __all__ = [
     "register_post_processor",
     "register_loss_fn",
     "_resolve_fn",
+    "begin_packed_call",
+    "finish_packed_call",
     "run_pipeline",
     "identity_post",
     "compute_entropy_and_logprobs_post",

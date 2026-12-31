@@ -31,7 +31,9 @@ from collections import deque
 from typing import Callable
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
+from arctic_platform.model.implementations.gpu.router_replay_recompute import _checkpoint_context
 from arctic_platform.model.implementations.gpu.router_replay_recompute import _in_recompute
 from arctic_platform.model.implementations.gpu.router_replay_recompute import _install_recompute_detector
 
@@ -75,22 +77,50 @@ def _checkpoint_frame() -> object | None:
 
     The frame is the closure of the saved-tensor hook ``checkpoint`` installs for that call. Forward and
     recompute of one call share it, and two calls get two frames, so interleaved forwards do not share a queue.
+    When that lookup fails, the recompute detector names the frame.
     """
+    frame, missed = _frame_of_top_hook()
+    if frame is None:
+        context = _checkpoint_context()
+        frame = None if context is None else context[0]
+        if frame is None and missed:
+            _mark_frame_lookup_failed()
+    return frame
+
+
+def require_checkpoint_frames() -> None:
+    """Raise unless two checkpointed forwards that wait together each find their own frame again in the recompute."""
+    _install_recompute_detector()
+    seen = []
+
+    def probe(x):
+        seen.append(_checkpoint_frame())
+        return x.sin()
+
+    x = torch.ones(1, requires_grad=True)
+    outputs = [checkpoint(probe, x, use_reentrant=False) for _ in range(2)]
+    for output in outputs:
+        output.backward()
+    if None in seen or len(seen) != 4 or seen[0] is seen[1] or seen[2] is not seen[0] or seen[3] is not seen[1]:
+        raise RuntimeError(
+            "combine replay: this PyTorch does not expose checkpoint frames, so several forwards "
+            "cannot wait for their backwards"
+        )
+
+
+def _frame_of_top_hook() -> tuple[object | None, bool]:
+    """The frame in the innermost saved-tensor hook, and whether the lookup failed: a hook without one, or no API."""
     top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
     if top is None:
-        _mark_frame_lookup_failed()
-        return None
+        return None, True
     try:
         hooks = top(False)
     except (AttributeError, TypeError):
-        _mark_frame_lookup_failed()
-        return None
+        return None, True
     if not hooks:
-        return None
+        return None, False
     frame = _frame_in_closure(hooks[0], set())
-    if frame is None:
-        _mark_frame_lookup_failed()
-    return frame
+    return frame, frame is None
 
 
 def _frame_in_closure(fn: object, seen: set[int]) -> object | None:
@@ -177,5 +207,8 @@ class CombineReplay:
             queue = self._queue(reading=False)
             if queue is None:
                 raise RuntimeError("combine replay: run() before start() on a graph-building forward")
-            queue.append((combined, combined._version))
+            # Detached: with its graph, the kept output would keep its own frame alive when no recompute takes it.
+            # ``detach`` shares the version counter, so an in-place write is still found.
+            kept = combined.detach()
+            queue.append((kept, kept._version))
         return combined

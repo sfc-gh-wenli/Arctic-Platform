@@ -69,6 +69,16 @@ def test_listed_layers_are_the_only_checkpointed_blocks(apply_ac):
         apply_ac(model, ActivationCheckpointConfig(mode="full", layers=[4], router_replay_recompute=False))
 
 
+@pytest.mark.parametrize("apply_ac", [glm52_builder.apply_ac, qwen35_builder.apply_ac], ids=["glm52", "qwen35"])
+def test_blocks_are_counted_whatever_their_names(apply_ac):
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleDict({"block": _Block([]), "7": _Block([])})
+    apply_ac(model, ActivationCheckpointConfig(mode="full", layers=[0], router_replay_recompute=False))
+    wrapped = [name for name, block in model.model.layers.items() if type(block).__name__ == "CheckpointWrapper"]
+    assert wrapped == ["block"]
+
+
 def _language_model_with_moe() -> tuple[nn.Module, MoE]:
     moe = MoE(
         MoEArgs(num_experts=2, num_shared_experts=0, top_k=1, use_grouped_mm=False, load_balance_coeff=None),

@@ -30,6 +30,7 @@ import deepspeed.runtime.sequence_parallel.parallel_state_sp as sp_mpu
 import deepspeed.utils.groups as ds_groups
 import torch.distributed as dist
 
+from arctic_platform.model.parallel import stages
 from arctic_platform.model.parallel import topology
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ def setup_parallel_groups(
     world_size=None,
     gpus_per_node=None,
     ep_group_layout: str = "auto",
+    num_layers=None,
 ):
     """Create the orthogonal SP and DeepEP expert process groups.
 
@@ -106,7 +108,13 @@ def setup_parallel_groups(
     Cases 2-4 share the contiguous SP + seq-DP groups from ``initialize_sequence_parallel`` and differ
     only in EP topology. ``ds_groups.mpu`` is registered last because the orthogonal builder reads the
     data-parallel world size from the global mpu and needs it unset while it runs.
+
+    With ``ARCTIC_STAGE_PIPELINE`` above 1 none of these applies: ``setup_stage_groups`` keeps every group in one
+    stage. Only that path reads ``num_layers``, the model's decoder layer count, and there it is required.
     """
+    if stages.requested_stages() > 1:
+        return setup_stage_groups(sp_size, ep_size, world_size, gpus_per_node, ep_group_layout, num_layers)
+
     if sp_size == 1:
         setup_replicated_expert_groups(ep_size)
         return SPGroups(None, None, 1, 0)
@@ -137,6 +145,59 @@ def setup_parallel_groups(
     elif ep_topology == "orthogonal":
         setup_orthogonal_expert_groups(sp_mpu, ep_size)
 
+    ds_groups.mpu = sp_mpu
+    return sp_result(sp_mpu)
+
+
+def _data_parallel_world_size() -> int:
+    """The copies of the model, from the groups that exist now: it stays right for a later mesh without stages."""
+    dense, sequence = sp_mpu.get_sequence_data_parallel_group(), sp_mpu.get_sequence_parallel_group()
+    return dist.get_world_size(group=dense) // dist.get_world_size(group=sequence)
+
+
+def setup_stage_groups(
+    sp_size: int, ep_size: int, world_size, gpus_per_node, ep_group_layout: str = "auto", num_layers=None
+) -> SPGroups:
+    """Build the groups of a stage pipeline (layout in ``stages.py``) and record this rank's layout.
+
+    The sequence-data-parallel group, over which ZeRO reduces and partitions dense gradients, is this stage's
+    ranks over all pipelines instead of the world: other stages hold other layers. ``num_layers`` must be given:
+    a caller that omits it does not know of stages. ``ARCTIC_STAGE_LAYERS`` decides the cut when it is set, whatever
+    ``num_layers`` says: a caller may only know the layer count of a
+    checkpoint that a debug option truncates later, and the model checks the cut against the layers it has.
+    ``dist.new_group`` is collective, so every rank creates the groups of all stages in the same order.
+    """
+    stages.refuse_unsupported_groups(ep_size, topology.normalize_ep_group_layout(ep_group_layout))
+    if not gpus_per_node:
+        raise ValueError("a stage pipeline requires gpus_per_node")
+    if world_size is None:
+        world_size = dist.get_world_size()
+    if num_layers is None:  # such a caller would run each stage as a whole model, and the ranks would wait forever
+        raise ValueError(
+            f"{stages.STAGES_ENV} is set, but the caller passed no num_layers, as one that cannot run the stage "
+            "schedule: use a server that runs it, or unset the switch"
+        )
+    layers_per_stage = stages.requested_layers_per_stage()
+    if layers_per_stage is not None:
+        num_layers = sum(layers_per_stage)
+    rank, gpus_per_node = dist.get_rank(), int(gpus_per_node)
+    layout = stages.rank_layout(rank, world_size, sp_size, ep_size, gpus_per_node, num_layers)
+    stages.virtual_hosts(ep_size)  # refuse a bad setting before the model loads
+    stages.set_current_layout(layout)
+
+    for start in range(0, world_size, sp_size):
+        ranks = list(range(start, start + sp_size))
+        group = dist.new_group(ranks)
+        if rank in ranks:
+            sp_mpu._SEQUENCE_PARALLEL_GROUP = group
+    for stage in range(layout.num_stages):
+        ranks = stages.stage_ranks(stage, world_size, sp_size, layout.num_stages)
+        group = dist.new_group(ranks)
+        if rank in ranks:
+            sp_mpu._SEQUENCE_DATA_PARALLEL_GROUP = group
+    # DeepSpeedConfig otherwise counts world / sp copies of the model, one per stage of every pipeline.
+    sp_mpu.get_data_parallel_world_size = _data_parallel_world_size
+    _register_independent_expert_groups(ep_size, world_size, topology.ep_groups(world_size, ep_size, gpus_per_node))
     ds_groups.mpu = sp_mpu
     return sp_result(sp_mpu)
 
@@ -189,6 +250,8 @@ def assert_expert_data_parallel_group_holds_every_replica(ep_name: str) -> None:
     otherwise turn a silent-and-correct group into a silent-and-wrong one, with expert gradients scaled by
     ``ep / dp`` and nothing raised.
 
+    In a stage pipeline only the ranks of this rank's stage hold its layers, so the replicas are looked for there.
+
     Collective on the default group: every rank contributes its position and every rank reaches the same verdict.
     """
     ep_ranks = list(ds_groups._EXPERT_PARALLEL_GROUP_RANKS[ep_name])
@@ -197,6 +260,9 @@ def assert_expert_data_parallel_group_holds_every_replica(ep_name: str) -> None:
     positions: list[Any] = [None] * dist.get_world_size()
     dist.all_gather_object(positions, position)
     replicas = sorted(peer for peer, peer_position in enumerate(positions) if peer_position == position)
+    layout = stages.current_layout()
+    if layout is not None:
+        replicas = [peer for peer in replicas if peer in layout.stage_ranks]
     registered = sorted(ds_groups._EXPERT_DATA_PARALLEL_GROUP_RANKS[ep_name])
     if registered != replicas:
         raise RuntimeError(
@@ -207,8 +273,19 @@ def assert_expert_data_parallel_group_holds_every_replica(ep_name: str) -> None:
         )
 
 
+def _consecutive_replica_groups(world_size: int, size: int) -> list[list[int]]:
+    """The ranks at the same position of every consecutive block of ``size``; in a stage pipeline, of every block
+    in the same stage."""
+    layout = stages.current_layout()
+    if layout is None:
+        return topology.intra_node_ep_replica_groups(world_size, size)
+    if layout.sp_size % size:
+        raise ValueError(f"a block of {size} ranks would cross stages of {layout.sp_size} ranks")
+    return stages.expert_copy_groups(world_size, layout.sp_size, size, layout.num_stages)
+
+
 def _register_independent_expert_groups(ep_size: int, world_size: int, ep_rank_groups, existing_ep_group=None) -> None:
-    """Register EP groups from ``ep_rank_groups`` and expert-DP from ``intra_node_ep_replica_groups``.
+    """Register EP groups from ``ep_rank_groups`` and expert-DP from ``_consecutive_replica_groups``.
 
     Used by decoupled intra-node EP and host-complete EP: both overlay consecutive-or-block EP on already
     built contiguous SP, and both name a shard by ``rank % ep``. ``dist.new_group`` is collective, so every
@@ -231,7 +308,7 @@ def _register_independent_expert_groups(ep_size: int, world_size: int, ep_rank_g
 
     expert_dp_group = None
     expert_dp_ranks: list[int] = []
-    for ranks in topology.intra_node_ep_replica_groups(world_size, ep_size):
+    for ranks in _consecutive_replica_groups(world_size, ep_size):
         group = dist.new_group(ranks)
         if rank in ranks:
             expert_dp_group = group
@@ -270,7 +347,7 @@ def setup_consecutive_expert_groups(size: int):
         everywhere: list[Any] = [None] * world_size
         dist.all_gather_object(everywhere, existing is not None)
         _register_independent_expert_groups(size, world_size, blocks, existing if all(everywhere) else None)
-    replicas = [peer for peer in range(world_size) if peer % size == rank % size]
+    replicas = next(ranks for ranks in _consecutive_replica_groups(world_size, size) if rank in ranks)
     registered = list(ds_groups._EXPERT_PARALLEL_GROUP_RANKS[name])
     registered_dp = sorted(ds_groups._EXPERT_DATA_PARALLEL_GROUP_RANKS[name])
     if registered != block or registered_dp != replicas:
@@ -396,13 +473,16 @@ def log_topology(
     if not gpus_per_node:
         raise ValueError("sequence parallelism above 1 requires gpus_per_node")
     resolved_gpus_per_node = int(gpus_per_node)
-    ep_topology = topology.resolve_ep_group_topology(
-        dist.get_world_size(),
-        sp_world_size,
-        ep_size,
-        resolved_gpus_per_node,
-        ep_group_layout,
-    )
+    if stages.current_layout() is not None:
+        ep_topology = "stage-pipeline"
+    else:
+        ep_topology = topology.resolve_ep_group_topology(
+            dist.get_world_size(),
+            sp_world_size,
+            ep_size,
+            resolved_gpus_per_node,
+            ep_group_layout,
+        )
     logger.info(
         "rank=%d parallel topology ep_group_layout=%s ep_topology=%s sp_size=%d sp_rank=%d "
         "ep_ranks=%s edp_ranks=%s sp_ranks=%s",

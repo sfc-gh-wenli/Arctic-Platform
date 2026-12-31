@@ -8,7 +8,10 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from arctic_platform.debug import phase_timer
+
 from ..routing_weights import apply_routing_weights
+from ..token_combine import fold_hosts
 from ..token_combine import gather_token_rows
 from ..token_combine import sum_rows_by_token
 from .combine_replay import CombineReplay
@@ -123,6 +126,7 @@ def _dispatch_setup_context(ctx, inputs, output) -> None:
     ctx.saved_handle = _handle_cache.get(handle_id.item())
 
 
+@phase_timer.timed("moe_dispatch_grad")
 def _dispatch_backward(
     ctx,
     grad_recv_x,
@@ -176,6 +180,7 @@ class _UcclEPCombine(torch.autograd.Function):
         return combined
 
     @staticmethod
+    @phase_timer.timed("moe_combine_grad")
     def backward(ctx, grad_combined: torch.Tensor) -> tuple[torch.Tensor, None]:
         assert _buffer is not None
         handle = ctx.handle
@@ -214,6 +219,7 @@ class _UcclEPReplayedCombine(torch.autograd.Function):
         raise RuntimeError("a replayed UCCL-EP combine is only part of a recompute and has no backward")
 
 
+@phase_timer.timed("moe_combine", "combine_consume")
 @torch.compiler.disable()
 def sync_combine() -> None:
     for pending_event in _pending_combine_events:
@@ -252,7 +258,10 @@ def get_buffer(group: ProcessGroup, hidden_bytes: int) -> Buffer:
 
     _configure_backward_barrier(group)
     num_nvl_bytes, num_rdma_bytes = 0, 0
-    for config in (Buffer.get_dispatch_config(group.size(), hidden_bytes), Buffer.get_combine_config(group.size())):
+    for config in (
+        Buffer.get_dispatch_config(group.size(), hidden_bytes),
+        Buffer.get_combine_config(group.size(), hidden_bytes),
+    ):
         num_nvl_bytes = max(config.get_nvl_buffer_size_hint(hidden_bytes, group.size()), num_nvl_bytes)
         num_rdma_bytes = max(config.get_rdma_buffer_size_hint(hidden_bytes, group.size()), num_rdma_bytes)
 
@@ -313,6 +322,7 @@ class _PendingDispatchState:
     score_before_experts: bool
 
 
+@phase_timer.timed("moe_dispatch", "dispatch_submit")
 def dispatch_tokens_async(
     hidden_states: torch.Tensor,
     selected_experts_indices: torch.Tensor,
@@ -321,7 +331,9 @@ def dispatch_tokens_async(
     group: ProcessGroup,
     *,
     score_before_experts: bool = True,
+    host_exchange: "tuple[HostExchanges, int] | None" = None,
 ) -> _PendingDispatchState:
+    """``host_exchange`` names the virtual host this dispatch is for; its backward then runs with the others'."""
     selected_experts_indices = selected_experts_indices.contiguous()
     top_scores = top_scores.contiguous()
     selected_experts_indices = selected_experts_indices.masked_fill(top_scores == 0, -1)
@@ -333,16 +345,11 @@ def dispatch_tokens_async(
         buffer.get_dispatch_layout(topk_idx=selected_experts_indices, num_experts=num_experts)
     )
 
+    layout = (num_tokens_per_rank, num_tokens_per_rdma_rank, is_token_in_rank, num_tokens_per_expert_dispatch)
     hidden_states, dispatched_indices, dispatched_expert_scores, num_tokens_per_expert, handle_id = (
-        torch.ops.ap_ucclep.dispatch(
-            hidden_states,
-            selected_experts_indices,
-            top_scores,
-            num_tokens_per_rank,
-            num_tokens_per_rdma_rank,
-            is_token_in_rank,
-            num_tokens_per_expert_dispatch,
-        )
+        torch.ops.ap_ucclep.dispatch(hidden_states, selected_experts_indices, top_scores, *layout)
+        if host_exchange is None
+        else _HostDispatch.apply(hidden_states, top_scores, *host_exchange, selected_experts_indices, *layout)
     )
 
     return _PendingDispatchState(
@@ -355,6 +362,7 @@ def dispatch_tokens_async(
     )
 
 
+@phase_timer.timed("moe_dispatch", "dispatch_consume")
 def finalize_dispatch_tokens(
     pending_state: _PendingDispatchState,
 ) -> tuple[torch.Tensor, torch.Tensor, _DispatchState]:
@@ -384,6 +392,7 @@ def finalize_dispatch_tokens(
     return hidden_states, num_tokens_per_expert, state
 
 
+@phase_timer.timed("moe_dispatch", "dispatch_consume")
 def finalize_dispatch_rows(
     pending_state: _PendingDispatchState,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -393,6 +402,7 @@ def finalize_dispatch_rows(
     return pending_state.hidden_states, pending_state.dispatched_indices, pending_state.dispatched_scores
 
 
+@phase_timer.timed("moe_combine", "combine_submit")
 def combine_rows(
     hidden_states: torch.Tensor, pending_state: _PendingDispatchState, replay: CombineReplay | None = None
 ) -> torch.Tensor:
@@ -405,6 +415,7 @@ def combine_rows(
     )
 
 
+@phase_timer.timed("moe_combine", "combine_submit")
 def combine_tokens(
     hidden_states: torch.Tensor, state: _DispatchState, replay: CombineReplay | None = None
 ) -> torch.Tensor:
@@ -417,6 +428,220 @@ def combine_tokens(
         lambda: _UcclEPCombine.apply(hidden_states, state.handle_id),
         lambda combined: _UcclEPReplayedCombine.apply(hidden_states, state.handle_id, combined),
     )
+
+
+class HostExchanges:
+    """The V exchanges of one expert call, one per virtual host, and what their backward passes between nodes.
+
+    Every rank must launch the same collectives in the same order. In forward and recompute the caller's loop fixes
+    it. In backward two nodes launch everything: ``_FoldHosts`` the V dispatches of the output's gradient, last host
+    first, as the hosts' backward runs, and ``_FanOutHosts`` the V combines of the input's, in host order. The nodes of a single host only wait for or hand over
+    tensors, so neither autograd's order among hosts nor a host without a gradient on some rank changes the launches.
+    An edge from the fold straight to the fan-out (``tie``) runs both nodes even where no host's rows have a graph.
+    """
+
+    def __init__(self, hosts: int) -> None:
+        self.handles: list[tuple | None] = [None] * hosts
+        self.device: torch.device | None = None
+        self.combined: list[torch.Tensor] = []
+        # Rows each host's experts received here: (count, hidden) and the routing weights' (count, top_k).
+        self.received: list[tuple[torch.Size, torch.Size] | None] = [None] * hosts
+        # Backward: the events of the dispatches launched together, then each host's gradients of what it received.
+        self.output_events: list[EventOverlap | None] = [None] * hosts
+        self.input_grads: list[tuple[torch.Tensor | None, torch.Tensor | None]] = [(None, None)] * hosts
+
+    def wait_output_grad(self, host: int) -> None:
+        event, self.output_events[host] = self.output_events[host], None
+        if event is not None:
+            event.current_stream_wait()
+
+
+def _placeholder(like: torch.Tensor, shape: torch.Size) -> torch.Tensor:
+    """Zeros of ``shape`` in one element's memory, for a graph edge whose tensor travels through HostExchanges."""
+    return like.new_zeros(()).expand(shape)
+
+
+class _FanOutHosts(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, scores: torch.Tensor, exchanges: HostExchanges, anchor: torch.Tensor | None):
+        ctx.exchanges = exchanges
+        ctx.x_dtype, ctx.scores_dtype = x.dtype, scores.dtype
+        ctx.set_materialize_grads(False)
+        hosts = range(len(exchanges.handles))
+        return (x.new_zeros(0), *(x.view_as(x) for _ in hosts), *(scores.view_as(scores) for _ in hosts))
+
+    @staticmethod
+    @phase_timer.timed("moe_dispatch_grad")
+    def backward(ctx, *_):
+        assert _buffer is not None
+        exchanges, need_scores = ctx.exchanges, ctx.needs_input_grad[1]
+        for host in range(len(exchanges.handles)):
+            exchanges.wait_output_grad(host)  # a host whose rows have no gradient here never waited
+        if not (ctx.needs_input_grad[0] or need_scores):
+            return None, None, None, None
+        grads, score_grads, events = [], [], []
+        for host, handle in enumerate(exchanges.handles):
+            (rows, scores), exchanges.input_grads[host] = exchanges.input_grads[host], (None, None)
+            rows_shape, scores_shape = exchanges.received[host]
+            device = exchanges.device
+            if rows is None:
+                rows = torch.zeros(rows_shape, dtype=ctx.x_dtype, device=device)
+            if need_scores:
+                scores = torch.zeros(scores_shape, device=device) if scores is None else scores.float()
+            grad, score_grad, after_event = _buffer.combine(
+                x=rows,
+                handle=handle,
+                topk_weights=scores if need_scores else None,
+                previous_event=_new_event_overlap(),
+                async_finish=True,
+                allocate_on_comm_stream=True,
+            )
+            grads.append(grad)
+            score_grads.append(score_grad)
+            events.append(after_event)
+        for after_event in events:
+            _finish_backward_event(after_event)
+        del rows, scores, after_event, events  # the received rows, before the fold allocates
+        grad_x = fold_hosts(grads).to(ctx.x_dtype)
+        # A routing weight went to one host; the others return zeros for it.
+        return grad_x, fold_hosts(score_grads).to(ctx.scores_dtype) if need_scores else None, None, None
+
+
+class _HostDispatch(torch.autograd.Function):
+    """``ap_ucclep::dispatch`` for one virtual host; its backward leaves the combine to ``_FanOutHosts``."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, topk_weights: torch.Tensor, exchanges: HostExchanges, host: int, topk_idx, *layout
+    ):
+        ctx.set_materialize_grads(False)
+        recv_x, recv_indices, recv_scores, counts, handle_id = _dispatch_op_impl(x, topk_idx, topk_weights, *layout)
+        ctx.mark_non_differentiable(recv_indices, counts, handle_id)
+        exchanges.handles[host] = _handle_cache[handle_id.item()]
+        exchanges.received[host] = recv_x.shape, recv_scores.shape
+        exchanges.device = x.device
+        ctx.exchanges, ctx.host, ctx.rest = exchanges, host, 3 + len(layout)
+        ctx.sent = x.shape, topk_weights.shape, x.dtype
+        return recv_x, recv_indices, recv_scores, counts, handle_id
+
+    @staticmethod
+    def backward(ctx, grad_recv_x, grad_recv_indices, grad_recv_scores, grad_counts, grad_handle_id):
+        ctx.exchanges.input_grads[ctx.host] = grad_recv_x, grad_recv_scores
+        x_shape, scores_shape, dtype = ctx.sent
+        device = ctx.exchanges.device
+        zero = torch.zeros((), dtype=dtype, device=device).expand(x_shape)
+        return (zero, torch.zeros((), device=device).expand(scores_shape)) + (None,) * ctx.rest
+
+
+class _HostCombine(torch.autograd.Function):
+    """Submits one virtual host's combine now; ``_FoldHosts`` reads its result, and launches its backward. The rows
+    themselves need not outlive the combine, so the edge to the fold carries a placeholder."""
+
+    @staticmethod
+    def forward(ctx, rows: torch.Tensor, handle_id: torch.Tensor, exchanges: HostExchanges, host: int):
+        assert _buffer is not None, "UCCL-EP buffer must be initialized before combine."
+        handle = _handle_cache.pop(handle_id.item(), None)
+        assert handle is not None, f"Handle not found for handle_id={handle_id.item()}"
+        combined, _, after_event = _buffer.combine(
+            x=rows,
+            handle=handle,
+            previous_event=_new_event_overlap(),
+            async_finish=True,
+            allocate_on_comm_stream=True,
+        )
+        _pending_combine_events.append(after_event)
+        exchanges.combined.append(combined)
+        ctx.exchanges, ctx.host = exchanges, host
+        return _placeholder(rows, rows.shape)
+
+    @staticmethod
+    @phase_timer.timed("moe_combine_grad")
+    def backward(ctx, grad: torch.Tensor):
+        ctx.exchanges.wait_output_grad(ctx.host)
+        return grad, None, None, None
+
+
+class _FoldHosts(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, exchanges: HostExchanges, tie: torch.Tensor, *edges: torch.Tensor) -> torch.Tensor:
+        ctx.exchanges = exchanges
+        combined, exchanges.combined = exchanges.combined, []
+        return fold_hosts(combined)
+
+    @staticmethod
+    @phase_timer.timed("moe_combine_grad")
+    def backward(ctx, grad: torch.Tensor):
+        assert _buffer is not None
+        exchanges, grad = ctx.exchanges, grad.contiguous()
+        grads: list[torch.Tensor | None] = [None] * len(exchanges.handles)
+        # Autograd runs the hosts' backward last host first: launched in that order, the first waits for one launch.
+        for host in reversed(range(len(grads))):
+            grads[host], _, _, _, _, exchanges.output_events[host] = _buffer.dispatch(
+                x=grad,
+                handle=exchanges.handles[host],
+                previous_event=_new_event_overlap(),
+                async_finish=True,
+                allocate_on_comm_stream=True,
+            )
+        # Not waited for: each host's _HostCombine waits before its experts' backward reads the rows.
+        return None, grad.new_zeros(0), *grads
+
+
+class _ReplayedFold(torch.autograd.Function):
+    """``_UcclEPReplayedCombine`` for a fold of several combines, whose handles ``release_host_rows`` dropped."""
+
+    @staticmethod
+    def forward(ctx, combined: torch.Tensor, *edges: torch.Tensor) -> torch.Tensor:
+        return combined.clone()
+
+    @staticmethod
+    def backward(ctx, grad_combined: torch.Tensor):
+        raise RuntimeError("a replayed fold is only part of a recompute and has no backward")
+
+
+def fan_out_hosts(x: torch.Tensor, scores: torch.Tensor, exchanges: HostExchanges, weights_need_grad: bool):
+    """``x`` and the routing weights once per virtual host. Their gradients come from the hosts' combines, folded as
+    ``fold_combined_hosts`` folds the outputs; autograd would add them in their own dtype, in the order they arrive.
+    Third, the ``tie`` that fold takes."""
+    hosts = len(exchanges.handles)
+    if weights_need_grad and torch.is_grad_enabled() and not (x.requires_grad or scores.requires_grad):
+        # Above frozen layers only the experts' weights have a gradient, and a rank without rows no graph to them.
+        anchor = x.new_zeros(0).requires_grad_()
+        return [x] * hosts, [scores] * hosts, _FanOutHosts.apply(x, scores, exchanges, anchor)[0]
+    tie, *outputs = _FanOutHosts.apply(x, scores, exchanges, None)
+    return outputs[:hosts], outputs[hosts:], tie
+
+
+@phase_timer.timed("moe_combine", "combine_submit")
+def combine_host_rows(
+    hidden_states: torch.Tensor, state: _DispatchState, exchanges: HostExchanges, host: int
+) -> torch.Tensor:
+    """``combine_tokens`` for one virtual host. The combined rows stay in ``exchanges`` until the fold; returned is
+    this host's edge to it."""
+    assert state.permuted_scores is None, "the experts apply the routing weights"
+    rows = _unpermute_tokens(hidden_states, state.permuted_indices, state.num_recv_tokens)
+    return _HostCombine.apply(rows, state.handle_id, exchanges, host)
+
+
+def release_host_rows(
+    hidden_states: torch.Tensor, state: _DispatchState, exchanges: HostExchanges, host: int
+) -> torch.Tensor:
+    """``combine_host_rows`` on a recompute that replays the fold: the rank's sums per token, for the tensors saved on
+    the way, without the combine; drops the dispatch handle."""
+    rows = _unpermute_tokens(hidden_states, state.permuted_indices, state.num_recv_tokens)
+    _handle_cache.pop(state.handle_id.item(), None)
+    exchanges.handles[host] = None
+    return rows
+
+
+def fold_combined_hosts(exchanges: HostExchanges, edges: list[torch.Tensor]) -> torch.Tensor:
+    """The combined rows of all hosts, folded. ``edges``: the fan-out's ``tie``, then each host's."""
+    sync_combine()
+    return _FoldHosts.apply(exchanges, *edges)
+
+
+def replayed_fold(combined: torch.Tensor, edges: list[torch.Tensor]) -> torch.Tensor:
+    return _ReplayedFold.apply(combined, *edges)
 
 
 register_ucclep_cuda_ops()

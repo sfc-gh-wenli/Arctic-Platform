@@ -57,7 +57,9 @@ from typing import Callable
 
 import torch
 
+from arctic_platform.debug.phase_timer import PhaseTimer
 from arctic_platform.model.implementations.vllm_aligned import ops
+from arctic_platform.model.parallel.stages import requested_stages
 
 FP8_BLOCK = 128  # block-FP8 weight block (rows and columns)
 # "0": run the KDA ops before o_proj once per emulated TP rank instead of once over all of them (same bits).
@@ -158,10 +160,9 @@ DETERMINISTIC_BWD_ENV = "ARCTIC_VLLM_ALIGNED_DETERMINISTIC_BWD"
 EXPERT_ROWS_MULTIPLE = 16
 _PHASE_PREFIX = contextvars.ContextVar("vllm_aligned_phase", default="fwd")
 _PHASE_NAMES: list[str] = []  # the open _phase blocks, innermost last
-_PHASES: list = []
-# Host (Python) seconds per phase since the last call: a rank whose host time far exceeds its GPU time in a phase is
-# holding its peers' collectives up from the CPU side.
-_HOST_PHASES: dict = {}
+# Device and host (Python) seconds per phase since the last call: a rank whose host time far exceeds its GPU time in a
+# phase is holding its peers' collectives up from the CPU side.
+_TIMER = PhaseTimer()
 _MARKS: list = []
 # Peak allocated bytes: per phase (the max over its runs) and per call. Each open phase holds the peak seen before its
 # latest child reset the device counter; the call's level holds the same for top-level phases.
@@ -205,26 +206,15 @@ def _timed_phase(name: str):
     if os.environ.get(PROFILE_ENV) not in ("1", "all"):
         yield
         return
-    # NCCL runs on its own stream: without a device sync a collective's wait shows in the next kernel reading it.
-    sync = os.environ.get(PROFILE_SYNC_ENV) == "1"
-    if sync:
-        torch.cuda.synchronize()
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    start.record()
-    host_start = time.perf_counter()
-    outer = _MEM_STACK[-1] if _MEM_STACK else _MEM_CALL
-    outer[0] = max(outer[0], torch.cuda.max_memory_allocated())
-    torch.cuda.reset_peak_memory_stats()
-    _MEM_STACK.append([0])
+    key = f"{_PHASE_PREFIX.get()}.{name}"
     try:
-        yield
+        with _TIMER.span(key, sync=os.environ.get(PROFILE_SYNC_ENV) == "1"):
+            outer = _MEM_STACK[-1] if _MEM_STACK else _MEM_CALL
+            outer[0] = max(outer[0], torch.cuda.max_memory_allocated())
+            torch.cuda.reset_peak_memory_stats()
+            _MEM_STACK.append([0])
+            yield
     finally:
-        if sync:
-            torch.cuda.synchronize()
-        end.record()
-        key = f"{_PHASE_PREFIX.get()}.{name}"
-        _PHASES.append((key, start, end))
-        _HOST_PHASES[key] = _HOST_PHASES.get(key, 0.0) + time.perf_counter() - host_start
         # the device counter keeps this phase's peak for its parent's later reads
         peak = max(_MEM_STACK.pop()[0], torch.cuda.max_memory_allocated())
         _MEM_PEAKS[key] = max(_MEM_PEAKS.get(key, 0), peak)
@@ -252,15 +242,14 @@ def _log_phases(tokens: int) -> None:
     import time
 
     now = time.perf_counter()
-    if _PHASES or _MARKS:
+    if _TIMER.spans or _MARKS:
         import collections
         import json
         import logging
 
         torch.cuda.synchronize()
-        totals: dict = collections.defaultdict(float)
-        for name, start, end in _PHASES:
-            totals[name] += start.elapsed_time(end) / 1000
+        device, host = _TIMER.totals()
+        totals: dict = collections.defaultdict(float, device)
         outs: dict = {}
         for name, event in _MARKS:
             base, end = name.rsplit(".", 1)
@@ -268,11 +257,9 @@ def _log_phases(tokens: int) -> None:
                 outs[base] = event
             elif base in outs:
                 totals[f"bwd.grad.{base}"] += outs.pop(base).elapsed_time(event) / 1000
-        _PHASES.clear()
         _MARKS.clear()
-        for key, seconds in _HOST_PHASES.items():
+        for key, seconds in host.items():
             totals[f"host.{key}"] = seconds
-        _HOST_PHASES.clear()
         gib = float(1 << 30)
         for key, peak in _MEM_PEAKS.items():
             totals[f"mem.{key}"] = peak / gib
@@ -3497,10 +3484,14 @@ def apply_vllm_aligned_glm5_next(model: Any, *, token_chunk_size: int, lm_head_f
     per-op backward differentiates each mixer on the whole sequence (the gather sums the ranks' gradients). With a
     turn plan the per-token operators take an even share of the expanded spans and the logprobs are gathered back.
     """
+    if requested_stages() > 1:
+        raise NotImplementedError("the vLLM-aligned forward does not support stages")
     if prefill_chunk < 0:
         raise ValueError("prefill_chunk must be non-negative")
     if backward not in ("stock", "vllm", "vllm_op"):
         raise ValueError(f"backward must be 'stock', 'vllm' or 'vllm_op', got {backward!r}")
+    if any(getattr(module, "virtual_hosts", 1) != 1 for module in model.modules()):
+        raise NotImplementedError("the vLLM-aligned forward sends tokens to experts itself: no virtual hosts")
     if sp_group is not None and torch.distributed.get_world_size(sp_group) > 1:
         model._vllm_aligned_sp_group = sp_group
     import types

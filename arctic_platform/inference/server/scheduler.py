@@ -21,6 +21,8 @@ from arctic_platform.inference.server.metrics import RequestRecord, _BoundedDequ
 logger = logging.getLogger("arctic_platform.inference.server")
 
 _LOG_AFFINITY = os.environ.get("ARCTIC_LOG_AFFINITY", "") == "1"
+# Place a new sticky key on the worker whose live keys hold the fewest prompt tokens, instead of the fewest keys.
+_PLACE_BY_CONTEXT = os.environ.get("ARCTIC_STICKY_PLACE_BY_CONTEXT", "") == "1"
 _MAX_KEYS = 500_000
 # Requests a worker may hold, as a multiple of capacity, before the rest wait here for whichever worker frees first.
 _BACKLOG = 2
@@ -62,6 +64,9 @@ class WorkerState:
     # Requests in flight here per sticky key, and when each other key's last request here ended, oldest first.
     busy_keys: Counter = field(default_factory=Counter)
     idle_keys: OrderedDict = field(default_factory=OrderedDict)
+    # Each live key's latest prompt length in tokens, and their sum.
+    key_tokens: dict = field(default_factory=dict)
+    live_tokens: int = 0
 
     @property
     def schedulable(self) -> bool:
@@ -85,7 +90,8 @@ class WorkerState:
         """Sticky keys with a request here, or whose last one here ended under ``_KEY_IDLE_S`` seconds ago."""
         cutoff = time.monotonic() - _KEY_IDLE_S
         while self.idle_keys and next(iter(self.idle_keys.values())) <= cutoff:
-            self.idle_keys.popitem(last=False)
+            key, _ = self.idle_keys.popitem(last=False)
+            self.live_tokens -= self.key_tokens.pop(key)
         return len(self.busy_keys) + len(self.idle_keys)
 
     def hold_key(self, req: _Request) -> None:
@@ -93,6 +99,9 @@ class WorkerState:
         if req.sticky:
             self.idle_keys.pop(req.key, None)
             self.busy_keys[req.key] += 1
+            tokens = _prompt_tokens(req.prompt)
+            self.live_tokens += tokens - self.key_tokens.get(req.key, 0)
+            self.key_tokens[req.key] = tokens
 
     def release_key(self, req: _Request) -> None:
         """Stop counting ``req``'s sticky key as busy here; it stays live until ``_KEY_IDLE_S`` passes."""
@@ -101,6 +110,13 @@ class WorkerState:
             if not self.busy_keys[req.key]:
                 del self.busy_keys[req.key]
                 self.idle_keys[req.key] = time.monotonic()
+
+
+def _prompt_tokens(prompt: Any) -> int:
+    """Token count of a token-id prompt (list or 1-D integer tensor); 0 for anything else, which the worker validates."""
+    if isinstance(prompt, list):
+        return len(prompt)
+    return int(prompt.numel()) if is_token_tensor(prompt) else 0
 
 
 def _compute_prefix_hash(prompt: Any) -> int:
@@ -128,7 +144,8 @@ class Scheduler:
     A request with no key goes to the less loaded of two random workers. A
     keyed one goes to the worker its key was first given, chosen that way then,
     except that a sticky key is first given the worker holding the fewest live
-    sticky keys; a prefix-hash key spills while its worker holds ``capacity``
+    sticky keys (with ``ARCTIC_STICKY_PLACE_BY_CONTEXT=1``, the fewest prompt
+    tokens across its live keys, then the fewest keys); a prefix-hash key spills while its worker holds ``capacity``
     requests and another has room, and a sticky one never spills. A worker
     takes up to ``_BACKLOG * capacity`` generate requests, never fewer than
     ``capacity``, and short of the worker actor's Ray slots by
@@ -524,9 +541,13 @@ class Scheduler:
 
         A key between turns counts: its context stays cached on that worker and grows there with each turn.
         """
+        def load(k: int) -> tuple[int, ...]:
+            ws = self._workers[k]
+            keys = ws.live_keys()  # first: it expires idle keys and their tokens
+            return (ws.live_tokens, keys, ws.active_requests) if _PLACE_BY_CONTEXT else (keys, ws.active_requests)
+
         candidates = (k for k, ws in enumerate(self._workers) if ws.schedulable and self._has_room(ws, stream))
-        return min(candidates, key=lambda k: (self._workers[k].live_keys(), self._workers[k].active_requests),
-                   default=None)
+        return min(candidates, key=load, default=None)
 
     def _least_loaded(self, stream: bool) -> int | None:
         """The less loaded of two random workers that can take a request, else the least loaded of all that can."""

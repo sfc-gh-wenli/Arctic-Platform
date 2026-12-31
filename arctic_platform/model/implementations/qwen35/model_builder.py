@@ -45,6 +45,7 @@ from arctic_platform.model.implementations.gpu.router_replay_recompute import in
 from arctic_platform.model.implementations.gpu.sp.gated_delta_net import repeat_query_key_for_value_heads
 from arctic_platform.model.implementations.debug.determinism import CHECKPOINT_PRESERVE_RNG_STATE
 from arctic_platform.model.implementations.moe.weights import hf_export_param_name
+from arctic_platform.model.parallel.stages import current_layout
 
 from .config import ModelConfig
 from arctic_platform.model.implementations.moe.distributed.ep_backend import get_ep_comm_module, uses_dispatch_ep
@@ -550,9 +551,13 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
         model_keys = dict.fromkeys(model.state_dict().keys())
 
         source_path = snapshot_path
-        if model.is_hf_state_dict(snapshot_keys) and model.is_prime_state_dict(model_keys):
+        staged = current_layout() is not None
+        # The keys name the format by its MoE layers, which a stage may not have.
+        if model.is_hf_state_dict(snapshot_keys) and (staged or model.is_prime_state_dict(model_keys)):
             if supports_direct_hf_loading(model):
-                cache_path = resolve_ready_conversion_cache_path(config, source_path, "prime")
+                # A stage reads its own layers from the original checkpoint; the cache loads through DCP, whose plan
+                # expects every rank to ask for the same tensors.
+                cache_path = None if staged else resolve_ready_conversion_cache_path(config, source_path, "prime")
                 if cache_path is None:
                     direct_hf_load = True
                 else:
@@ -619,6 +624,8 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
     state_dict = strip_lora_from_state_dict(state_dict)
     if model.config.tie_word_embeddings:
         del state_dict["lm_head.weight"]
+    if current_layout() is not None and not direct_hf_load:
+        raise NotImplementedError("stages load their layers from an original Hugging Face checkpoint only")
     if direct_hf_load:
         load_hf_weights(state_dict, snapshot_path, model.convert_layer_to_prime)
     else:
@@ -704,8 +711,12 @@ def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
             f"pin_memory_bucket_size_mib={ac_config.offload_config.pin_memory_bucket_size_mib})"
         )
 
-    ac_config.check_layers_exist(len(language_model.layers))
+    layout = current_layout()
+    held = len(language_model.layers)
+    ac_config.check_layers_exist(held if layout is None else language_model.config.num_hidden_layers)
     for layer_id, (layer_name, transformer_block) in enumerate(language_model.layers.named_children()):
+        if layout is not None:
+            layer_id = int(layer_name)  # the global number: a stage holds only some of the layers
         if not ac_config.checkpoints(layer_id):
             if offload_manager is not None:
                 # Not recomputed: its saved intermediates stay on the GPU (the memory spent instead).

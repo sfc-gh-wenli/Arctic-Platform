@@ -37,9 +37,12 @@ from weakref import WeakKeyDictionary
 import torch
 import torch.nn as nn
 
+from arctic_platform.debug.weight_sync import VERIFY_ENV
+from arctic_platform.debug.weight_sync import enabled as weight_sync_verification_enabled
 from arctic_platform.debug.weight_sync import maybe_bind_broadcast_trainer_inventory
 from arctic_platform.debug.weight_sync import maybe_cleanup_broadcast_export
 from arctic_platform.debug.weight_sync import maybe_complete_broadcast_trainer_inventory
+from arctic_platform.model.parallel import stages
 
 WeightFormat = Literal["hf", "vllm", "lora"]
 WeightIterator = Iterator[tuple[str, torch.Tensor]]
@@ -471,8 +474,12 @@ def wait_for_export_collective(tensor: torch.Tensor) -> None:
     contributes shards to the master's export would queue every collective of the export at once while the master
     converts and sends layer by layer, so any export longer than the group timeout aborts the job.
     """
+    from arctic_platform.model.implementations.moe.stage_export import wait_for_stream
+
     if tensor.is_cuda:
-        torch.cuda.current_stream(tensor.device).synchronize()
+        stream = torch.cuda.current_stream(tensor.device)
+        if not wait_for_stream(stream):
+            stream.synchronize()
 
 
 def _gather_ep_shards(parameter: Any) -> list[torch.Tensor]:
@@ -676,8 +683,14 @@ def save_hf_pretrained(model: nn.Module, output_dir: str) -> None:
 
     Refuses a model that holds parameters outside their data (``HeldParameters``: ``moe/frozen_held.py``'s frozen
     holdings), which the calling rank alone cannot gather: write its HF tree from ``iter_model_weights`` on every rank.
+    Refuses a stage of a pipeline for the same reason.
     """
     base = pretrained_module_for_hf_save(model)
+    if stages.current_layout() is not None:
+        raise NotImplementedError(
+            "save_hf_pretrained writes the calling rank's module, which holds one stage of the model: write the HF "
+            "tree from iter_model_weights(model, 'hf', include_skipped=True) on every rank"
+        )
     if _HELD_PARAMETERS.get(base) is not None or _HELD_PARAMETERS.get(model) is not None:
         raise NotImplementedError(
             f"save_hf_pretrained writes on one rank, and {type(base).__name__} holds parameters outside their data "
@@ -944,6 +957,20 @@ def _persistent_buffers(model: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
             yield name, buffer
 
 
+def _staged_export_refusal(model: nn.Module, weight_format: WeightFormat) -> str | None:
+    """Why ``iter_model_weights`` cannot export ``model`` split into stages; None when it can, or is not split."""
+    if stages.current_layout() is None:
+        return None
+    if weight_sync_verification_enabled():
+        return f"{VERIFY_ENV}=1 needs the same parameters on every rank; the stages of a pipeline hold different ones"
+    if getattr(weight_export_contract(model), weight_format, None) is None:
+        return (
+            f"{type(model).__name__} has no staged weight_format={weight_format!r} export; the generic exporter "
+            "would yield the first stage only"
+        )
+    return None
+
+
 @maybe_cleanup_broadcast_export
 def iter_model_weights(
     model: nn.Module,
@@ -975,6 +1002,10 @@ def iter_model_weights(
         raise ValueError("include_skipped is only supported for weight_format='hf'")
     if weight_format != "lora" and not include_skipped:
         validate_full_weight_sync_source(model, weight_format)
+    if refusal := _staged_export_refusal(model, weight_format):
+        if is_master or not include_skipped:
+            raise CollectiveWeightExportError(refusal)
+        return  # a checkpoint's peers go on to the writer's status barrier, as below
     maybe_bind_broadcast_trainer_inventory(model, is_master=is_master, is_zero3=is_zero3)
     if weight_format == "lora":
         yield from iter_lora_weights(model, is_master=is_master, is_zero3=is_zero3)
