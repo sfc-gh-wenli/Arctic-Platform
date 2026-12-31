@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -409,3 +410,122 @@ class TestStickyPlacement:
             await sch.shutdown()
 
         asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Placement by live context (ARCTIC_STICKY_PLACE_BY_CONTEXT)
+# ---------------------------------------------------------------------------
+
+def _place_tokens(sch: Scheduler, key: str, idx: int, n_tokens: int) -> None:
+    """Send a ``n_tokens``-token turn of ``key`` to worker ``idx`` by making it the only worker available."""
+    others = [k for k in range(len(sch._workers)) if k != idx]
+    for k in others:
+        sch.mark_worker_unavailable(k)
+    sch.submit(list(range(n_tokens)), {}, routing_key=key)
+    for k in others:
+        sch.mark_worker_available(k)
+    assert sch._keys[key] == idx
+
+
+async def _one_long_key_on_0_two_short_keys_on_1(sch: Scheduler, workers: list[_Worker]) -> None:
+    _place_tokens(sch, "long", 0, 1000)
+    _place_tokens(sch, "short-a", 1, 10)
+    _place_tokens(sch, "short-b", 1, 10)
+    for worker in workers:
+        for call in worker.calls:
+            call.set_result({"text": "turn done"})
+    await _settle()
+
+
+class TestPlacementByContext:
+    @pytest.mark.parametrize("by_context, expected", [(False, 0), (True, 1)])
+    def test_new_key_goes_to_worker_with_fewest_live_tokens(self, by_context, expected):
+        async def run() -> None:
+            workers = [_Worker(), _Worker()]
+            sch = Scheduler(workers, capacity=8, place_by_context=by_context)
+            await _one_long_key_on_0_two_short_keys_on_1(sch, workers)
+            assert [(ws.live_keys(), ws.live_tokens) for ws in sch._workers] == [(1, 1000), (2, 20)]
+            sch.submit([1, 2, 3], {}, routing_key="new")
+            assert sch._keys["new"] == expected
+            await sch.shutdown()
+
+        asyncio.run(run())
+
+    def test_a_key_counts_its_latest_prompt_and_its_tokens_expire_with_it(self, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(scheduler_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+        async def run() -> None:
+            workers = [_Worker(), _Worker()]
+            sch = Scheduler(workers, capacity=8, place_by_context=True)
+            await _one_long_key_on_0_two_short_keys_on_1(sch, workers)
+            sch.submit(list(range(30)), {}, routing_key="short-a")  # its next turn: the longer prompt replaces the shorter
+            assert sch._workers[1].live_tokens == 40
+            workers[1].calls[-1].set_result({"text": "turn done"})
+            await _settle()
+            clock[0] += scheduler_module._KEY_IDLE_S
+            assert [(ws.live_keys(), ws.live_tokens) for ws in sch._workers] == [(0, 0), (0, 0)]
+            await sch.shutdown()
+
+        asyncio.run(run())
+
+    def test_text_prompts_keep_fewest_keys_before_fewest_active(self):
+        async def run() -> None:
+            workers = [_Worker(), _Worker()]
+            sch = Scheduler(workers, capacity=8, place_by_context=True)
+            await _three_keys_between_turns_on_0_one_mid_turn_on_1(sch, workers)
+            # Worker 0: three keys, none active. Worker 1: one key, one active. Text prompts count no tokens.
+            sch.submit("e turn 1", {}, routing_key="e")
+            assert sch._keys["e"] == 1
+            await sch.shutdown()
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("by_context", [False, True])
+    def test_a_prompt_the_worker_rejects_does_not_stall_the_queue(self, by_context):
+        async def run() -> None:
+            workers = [_Worker()]
+            sch = Scheduler(workers, capacity=1, place_by_context=by_context)
+            sch.submit(None, {}, routing_key="bad")
+            workers[0].calls[-1].set_exception(ValueError("invalid prompt"))
+            await _settle()
+            sch.submit([1, 2], {}, routing_key="good")
+            assert len(workers[0].calls) == 2
+            await sch.shutdown()
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize(
+        "model_env, process_place, process_log, expected, logs",
+        [
+            ({}, False, False, 0, False),
+            ({"ARCTIC_STICKY_PLACE_BY_CONTEXT": "1"}, False, False, 1, False),
+            ({"ARCTIC_LOG_AFFINITY": "1"}, False, False, 0, True),
+            ({}, True, False, 1, False),
+            ({"ARCTIC_STICKY_PLACE_BY_CONTEXT": "0"}, True, False, 0, False),
+            ({}, False, True, 0, True),
+            ({"ARCTIC_LOG_AFFINITY": "0"}, False, True, 0, False),
+        ],
+    )
+    def test_the_pool_scheduler_takes_each_switch_from_the_model_extra_env_over_the_process(
+        self, monkeypatch, caplog, model_env, process_place, process_log, expected, logs
+    ):
+        # The pool's scheduler runs in the zone's shared driver process, whose os.environ never holds a model's extra_env.
+        from arctic_platform.inference.server.replica_pool import ReplicaPool
+
+        monkeypatch.setattr(scheduler_module, "_PLACE_BY_CONTEXT", process_place)
+        monkeypatch.setattr(scheduler_module, "_LOG_AFFINITY", process_log)
+        pool = ReplicaPool()
+        pool._config = SimpleNamespace(extra_env=model_env)
+
+        async def run() -> None:
+            workers = [_Worker(), _Worker()]
+            sch = pool._make_scheduler(workers, 8)
+            await _one_long_key_on_0_two_short_keys_on_1(sch, workers)
+            sch.submit([1, 2, 3], {}, routing_key="new")
+            assert sch._keys["new"] == expected
+            await sch.shutdown()
+
+        with caplog.at_level(logging.WARNING, logger="arctic_platform.inference.server"):
+            asyncio.run(run())
+        assert any(r.getMessage().startswith("AFFINITY ") for r in caplog.records) == logs
