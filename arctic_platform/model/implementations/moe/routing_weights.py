@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from .expert_grad_fp32 import Fp32GradSink
+
 try:
     import triton
     import triton.language as tl
@@ -141,8 +143,19 @@ def apply_routing_weights(
 
 class _WeightedDownProjection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, scores: torch.Tensor):
-        counts = torch.diff(offsets, prepend=offsets.new_zeros(1)).tolist()
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        offsets: torch.Tensor,
+        scores: torch.Tensor,
+        weight_grad_fp32: Fp32GradSink | None,
+    ):
+        ctx.weight_grad_fp32 = weight_grad_fp32
+        if weight_grad_fp32 is None:
+            counts = torch.diff(offsets, prepend=offsets.new_zeros(1)).tolist()
+        else:
+            counts = weight_grad_fp32.counts  # already on the host
         ctx.rows = sum(counts)
         out = hidden.new_empty(hidden.shape[0], weight.shape[1])
         unweighted = torch.empty_like(out) if ctx.needs_input_grad[3] else None
@@ -164,12 +177,13 @@ class _WeightedDownProjection(torch.autograd.Function):
         out[ctx.rows :].zero_()
         if unweighted is not None:
             unweighted[ctx.rows :].zero_()
-        ctx.save_for_backward(hidden, weight, offsets, scores, unweighted)
+        saved_counts = None if weight_grad_fp32 is None else weight_grad_fp32.saved_counts
+        ctx.save_for_backward(hidden, weight, offsets, scores, unweighted, saved_counts)
         return out
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        hidden, weight, offsets, scores, unweighted = ctx.saved_tensors
+        hidden, weight, offsets, scores, unweighted, saved_counts = ctx.saved_tensors
         # The BF16 grouped GEMM followed by apply_routing_weights has this backward, on the same saved tensors.
         weighted, grad_scores = _routing_weights_backward(
             unweighted if ctx.needs_input_grad[3] else grad_output,
@@ -183,18 +197,25 @@ class _WeightedDownProjection(torch.autograd.Function):
             grad_hidden = torch._grouped_mm(weighted, weight, offs=offsets)
             grad_hidden[ctx.rows :].zero_()
         if ctx.needs_input_grad[1]:
+            if ctx.weight_grad_fp32 is not None:
+                ctx.weight_grad_fp32.add(weighted, hidden, saved_counts)
             grad_weight = torch._grouped_mm(weighted.t(), hidden, offs=offsets)
-        return grad_hidden, grad_weight, None, grad_scores
+        return grad_hidden, grad_weight, None, grad_scores, None
 
 
 def weighted_down_projection(
-    hidden: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, scores: torch.Tensor
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    offsets: torch.Tensor,
+    scores: torch.Tensor,
+    weight_grad_fp32: Fp32GradSink | None = None,
 ) -> torch.Tensor:
     """``scores * (hidden_e @ weight[e].T)`` for the rows of each expert, rounded once from the FP32 accumulator.
 
     This is vLLM's fused MoE epilogue: the second GEMM's FP32 accumulator times the routing weight, one cast.
     ``hidden`` holds each expert's rows in turn, ``offsets`` is the cumulative row count per expert (int32) and
     ``weight`` is ``[experts, out, in]``. Rows past ``offsets[-1]`` are zero. The FP32 accumulator exists for one
-    expert's rows at a time.
+    expert's rows at a time. ``weight_grad_fp32`` also receives the weight's gradient in FP32
+    (``expert_grad_fp32.py``).
     """
-    return _WeightedDownProjection.apply(hidden, weight, offsets, scores)
+    return _WeightedDownProjection.apply(hidden, weight, offsets, scores, weight_grad_fp32)
